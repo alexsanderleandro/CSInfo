@@ -650,7 +650,7 @@ class CSInfoGUI(tk.Tk):
         self.lbl_progress = ttk.Label(bar_fr, text='Pronto')
         self.lbl_progress.pack(side='right')
 
-        rodape = tk.Label(self, text=f'CSInfo by CEOsoftware | Versão: {__version__}', font=('Segoe UI', 8), fg='#666')
+        rodape = tk.Label(self, text='CSInfo by CEOsoftware', font=('Segoe UI', 8), fg='#666')
         rodape.pack(side='bottom', pady=(0, 6), fill='x')
 
         # topo com logotipo, nome e subtítulo
@@ -659,11 +659,16 @@ class CSInfoGUI(tk.Tk):
             top_frame = ttk.Frame(self)
             # começar em x=0 para que o frame ocupe toda a largura do root
             top_frame.place(x=0, y=6, relwidth=1.0)
-            # título interno centralizado (visível também em tela cheia)
+            # título interno centralizado (visível também em tela cheia), com a versão
+            # do app logo após o nome, à esquerda dentro do bloco do título
             try:
                 # armazenar como atributo para permitir ajustes futuros
-                self.title_lbl = ttk.Label(top_frame, text='CSInfo - Inventário e controle de computadores', font=('Segoe UI', 10, 'bold'), anchor='center')
-                self.title_lbl.place(relx=0.5, rely=0.0, anchor='n')
+                self.title_frame = ttk.Frame(top_frame)
+                self.title_frame.place(relx=0.5, rely=0.0, anchor='n')
+                self.title_lbl = ttk.Label(self.title_frame, text='CSInfo - Inventário e controle de computadores', font=('Segoe UI', 10, 'bold'))
+                self.title_lbl.pack(side='left')
+                self.lbl_version = ttk.Label(self.title_frame, text=f'v{__version__}', font=('Segoe UI', 8), foreground='#888')
+                self.lbl_version.pack(side='left', padx=(6, 0), pady=(3, 0))
             except Exception:
                 pass
             # logo interno removido para evitar duplicidade com o caption da janela

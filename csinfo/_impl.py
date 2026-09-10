@@ -50,17 +50,22 @@ def clear_default_credential():
     return True
 
 def get_network_details(computer_name=None):
+    # Nota: a versão anterior pegava só IPAddress[0]/DefaultIPGateway[0] — descartando
+    # qualquer IP secundário e todo IPv6 — e nunca lia IPSubnet (máscara) nem se o
+    # adaptador usa DHCP. Agora reporta todos os IPs do adaptador e essas duas informações.
     ps = r'''
     $adapters = Get-WmiObject Win32_NetworkAdapterConfiguration | Where-Object { $_.IPEnabled -eq $true }
     $out = @()
     foreach ($a in $adapters) {
-        $ip = $a.IPAddress[0]
-        $gw = $a.DefaultIPGateway[0]
+        $ip = ($a.IPAddress -join ", ")
+        $mask = if ($a.IPSubnet) { $a.IPSubnet[0] } else { "" }
+        $gw = if ($a.DefaultIPGateway) { $a.DefaultIPGateway -join ", " } else { "" }
         $dns = $a.DNSServerSearchOrder -join ", "
         $mac = $a.MACAddress
         $desc = $a.Description
+        $dhcp = if ($a.DHCPEnabled) { "Sim" } else { "Não" }
         $out += [PSCustomObject]@{
-            IP = $ip; Gateway = $gw; DNS = $dns; MAC = $mac; Descricao = $desc
+            IP = $ip; Mascara = $mask; Gateway = $gw; DNS = $dns; MAC = $mac; Descricao = $desc; DHCP = $dhcp
         }
     }
     $out | ConvertTo-Json -Compress
@@ -77,78 +82,30 @@ def get_network_details(computer_name=None):
 def get_firewall_status(computer_name=None):
     ps = r'''
     try {
-        $profiles = Get-NetFirewallProfile
+        $profiles = Get-NetFirewallProfile -ErrorAction Stop
         $out = @()
         foreach ($p in $profiles) {
-                if os.path.exists(tmp_path):
-                    os.replace(tmp_path, path)
-                # limpar sidecar se ainda existir (não deixamos arquivos temporários após sucesso)
-                try:
-                    # tentar várias localizações possíveis do sidecar, pois o path
-                    # de saída pode ser absoluto/externo ao workspace
-                    candidates = []
-                    try:
-                        candidates.append(annots_sidecar)
-                    except Exception:
-                        pass
-                    try:
-                        candidates.append(path + '.tmp.annots.jsonl')
-                    except Exception:
-                        pass
-                    try:
-                        candidates.append(path + '.annots.jsonl')
-                    except Exception:
-                        pass
-                    try:
-                        candidates.append(tmp_path + '.annots.jsonl')
-                    except Exception:
-                        pass
-                    # deduplicate
-                    seen = set()
-                    for c in candidates:
-                        if not c:
-                            continue
-                        if c in seen:
-                            continue
-                        seen.add(c)
-                        try:
-                            if os.path.exists(c):
-                                os.remove(c)
-                        except Exception:
-                            # não falhar a exportação por conta do cleanup
-                            pass
-                except Exception:
-                    pass
-                # também limpar qualquer sidecar no diretório de exportação (padrão do usuário)
-                try:
-                    export_dir = os.path.dirname(os.path.abspath(path)) or os.getcwd()
-                    base = os.path.splitext(os.path.basename(path))[0]
-                    # padrão: arquivos que contenham o base do nome e terminem com .annots.jsonl
-                    candidates = []
-                    try:
-                        for fn in os.listdir(export_dir):
-                            if fn.endswith('.annots.jsonl') and base in fn:
-                                candidates.append(os.path.join(export_dir, fn))
-                    except Exception:
-                        candidates = []
-
-                    # tentar remover com algumas tentativas (em caso de locks temporários)
-                    import time
-                    for full in candidates:
-                        for attempt in range(3):
-                            try:
-                                if os.path.exists(full):
-                                    os.remove(full)
-                                break
-                            except Exception:
-                                time.sleep(0.12)
-                                continue
-                except Exception:
-                    pass
+            $out += [PSCustomObject]@{
+                Perfil = $p.Name
+                Ativado = ($p.Enabled -eq $true -or $p.Enabled -eq 1)
             }
         }
         $out | ConvertTo-Json -Compress
-    } catch { "NÃO OBTIDO" }
+    } catch {
+        try {
+            # Fallback via WMI/registro para sistemas sem o módulo NetSecurity (Server 2008 R2 e anteriores)
+            $out = @()
+            $regBase = "HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
+            $map = @{ "DomainProfile" = "Domain"; "StandardProfile" = "Private"; "PublicProfile" = "Public" }
+            foreach ($key in $map.Keys) {
+                $p = Get-ItemProperty -Path (Join-Path $regBase $key) -Name EnableFirewall -ErrorAction SilentlyContinue
+                if ($p) {
+                    $out += [PSCustomObject]@{ Perfil = $map[$key]; Ativado = ($p.EnableFirewall -eq 1) }
+                }
+            }
+            $out | ConvertTo-Json -Compress
+        } catch { "NÃO OBTIDO" }
+    }
     '''
     out = run_powershell(ps, computer_name=computer_name)
     try:
@@ -165,8 +122,15 @@ def get_bitlocker_status(computer_name=None):
         $vols = Get-BitLockerVolume -ErrorAction SilentlyContinue
         $out = @()
         foreach ($v in $vols) {
+            # Nota: "VolumeLetter" não existe no objeto retornado por Get-BitLockerVolume —
+            # a propriedade correta é MountPoint. ProtectionStatus/LockStatus são enums;
+            # convertê-los para string explicitamente, senão ConvertTo-Json serializa o
+            # valor numérico cru (0/1), que fica ilegível no relatório.
             $out += [PSCustomObject]@{
-                Unidade = $v.VolumeLetter; Protegido = $v.ProtectionStatus; Status = $v.LockStatus
+                Unidade = $v.MountPoint
+                Protegido = $v.ProtectionStatus.ToString()
+                Status = $v.LockStatus.ToString()
+                Percentual = $v.EncryptionPercentage
             }
         }
         $out | ConvertTo-Json -Compress
@@ -208,6 +172,19 @@ def get_running_processes(computer_name=None):
     except Exception:
         return []
 
+# Nome amigável e descrição de cada serviço crítico monitorado — Get-Service não traz
+# uma descrição útil por si só (DisplayName varia por idioma/versão do Windows), então
+# mantemos aqui um texto fixo em pt-BR para deixar claro, no relatório, para que serve
+# cada serviço, em vez de mostrar só o nome técnico interno.
+_CRITICAL_SERVICES_INFO = {
+    'wuauserv': ('Windows Update', 'Gerencia o download e instalação das atualizações do Windows.'),
+    'WinDefend': ('Microsoft Defender Antivirus Service', 'Serviço principal do antivírus Microsoft Defender.'),
+    'BITS': ('Background Intelligent Transfer Service', 'Faz transferências de arquivos em segundo plano, usado pelo Windows Update e outros componentes.'),
+    'Spooler': ('Print Spooler', 'Gerencia impressoras e trabalhos de impressão.'),
+    'LanmanServer': ('Server', 'Permite compartilhar arquivos, pastas e impressoras pela rede.'),
+    'LanmanWorkstation': ('Workstation', 'Permite ao computador acessar compartilhamentos de arquivos/impressoras de outros computadores na rede.'),
+}
+
 def get_critical_services(computer_name=None):
     ps = r'''
     $names = @("wuauserv", "WinDefend", "BITS", "Spooler", "LanmanServer", "LanmanWorkstation")
@@ -215,7 +192,9 @@ def get_critical_services(computer_name=None):
     foreach ($n in $names) {
         $s = Get-Service -Name $n -ErrorAction SilentlyContinue
         if ($s) {
-            $out += [PSCustomObject]@{Nome=$s.Name; Status=$s.Status}
+            # Status é um enum (ServiceControllerStatus); converter para string, senão
+            # ConvertTo-Json emite o valor numérico cru (ex: 4 em vez de "Running").
+            $out += [PSCustomObject]@{Nome=$s.Name; Status=$s.Status.ToString()}
         }
     }
     $out | ConvertTo-Json -Compress
@@ -343,6 +322,15 @@ def run_powershell(cmd, computer_name=None, timeout=20, retries=2, initial_backo
         timeout = computer_name
         computer_name = None
 
+    # Validar formato do nome/IP do alvo remoto antes de interpolá-lo em um script
+    # PowerShell. Sem isso, um computer_name malicioso ou malformado (aspas, ';', '{}')
+    # poderia injetar comandos no ScriptBlock do Invoke-Command, ou — pior — se a
+    # validação simplesmente fosse ignorada, o código cairia no ramo de execução local
+    # e coletaria (e rotularia) dados da máquina local como se fossem da remota.
+    if computer_name:
+        if not re.match(r'^[A-Za-z0-9][A-Za-z0-9\-\.:]{0,254}$', str(computer_name)):
+            return ""
+
     # guardar comando original para possíveis re-execucoes
     original_cmd = cmd
 
@@ -425,9 +413,22 @@ def run_powershell(cmd, computer_name=None, timeout=20, retries=2, initial_backo
             except Exception:
                 session_log = os.path.join(tempfile.gettempdir(), f"csinfo_debug_session_{os.getpid()}_{int(time.time())}.log")
 
+    def _mask_secret(full_cmd):
+        """Mascara a senha em texto claro antes de gravar o comando no log de debug."""
+        try:
+            masked = list(full_cmd) if isinstance(full_cmd, (list, tuple)) else full_cmd
+            if isinstance(masked, list):
+                masked = [re.sub(r"(ConvertTo-SecureString ')[^']*(')", r"\1***\2", str(part)) for part in masked]
+            else:
+                masked = re.sub(r"(ConvertTo-SecureString ')[^']*(')", r"\1***\2", str(masked))
+            return masked
+        except Exception:
+            return full_cmd
+
     def _write_debug_entry(full_cmd, computer, to, dur=None, return_code=None, output=None, exc=None):
         """Escreve uma entrada de debug no arquivo de sessão (append) e opcionalmente cria um arquivo individual."""
         try:
+            full_cmd = _mask_secret(full_cmd)
             header = "--- CSInfo debug entry ---\n"
             ts = datetime.utcnow().isoformat() + 'Z'
             lines = [header, f"TIMESTAMP_UTC: {ts}\n", f"COMMAND: {full_cmd}\n", f"COMPUTER: {computer}\n", f"TIMEOUT: {to}\n"]
@@ -479,7 +480,17 @@ def run_powershell(cmd, computer_name=None, timeout=20, retries=2, initial_backo
             else:
                 sel_cmd = cmd
 
-            cmd_with_encoding = f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {sel_cmd}"
+            # [Console]::OutputEncoding só afeta o que o próprio PowerShell escreve; programas
+            # externos chamados de dentro do script (cscript, ping, etc.) continuam emitindo no
+            # code page OEM ativo. Trocar o code page do console (chcp 65001) e também
+            # $OutputEncoding (usado quando a saída é redirecionada, como aqui) resolve o mojibake
+            # em textos acentuados vindos dessas ferramentas.
+            cmd_with_encoding = (
+                "chcp 65001 > $null; "
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+                f"{sel_cmd}"
+            )
             full = ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd_with_encoding]
 
             if os.name == 'nt':
@@ -504,20 +515,27 @@ def run_powershell(cmd, computer_name=None, timeout=20, retries=2, initial_backo
             return out.strip()
         except subprocess.CalledProcessError as cpe:
             last_exc = cpe
-            # gravar debug e sair (erro do comando)
+            # gravar debug
             if debug_enabled:
                 try:
                     _write_debug_entry(full, computer_name, timeout, dur=(time.time()-ts), return_code=getattr(cpe, 'returncode', 'ERR'), output=getattr(cpe, 'output', ''))
                 except Exception:
                     pass
-            # não retryar em caso de erro específico de execução (mas permitiremos retry em timeout)
+            # Erros de execução remota (WinRM ocupado, RPC indisponível, falha transitória
+            # de autenticação) também retornam exit code != 0. Retryar como nos demais
+            # erros — quando há variantes remotas, a próxima tentativa usa um método de
+            # autenticação diferente, o que também ajuda em falhas não-transitórias.
+            if attempt < retries:
+                time.sleep(backoff)
+                backoff *= 2
+                continue
             break
         except Exception as exc:
             last_exc = exc
             # se não for a última tentativa, esperar e retryar
             if debug_enabled:
                 try:
-                    _write_debug_entry(full, computer_name, timeout, dur=(time.time()-ts), exc=exc)
+                    _write_debug_entry(full, computer_name, timeout, exc=exc)
                 except Exception:
                     pass
             if attempt < retries:
@@ -526,11 +544,9 @@ def run_powershell(cmd, computer_name=None, timeout=20, retries=2, initial_backo
                 continue
             break
 
-    return ""
-
-    # Se falhou e estamos executando remotamente sem credencial, oferecer prompt interativo (uma vez)
-    # Observação: isso só ocorre se não passamos credential explicitamente
-    if computer_name and not credential:
+    # Se falhou e estamos executando remotamente sem credencial, oferecer prompt interativo
+    # (uma vez) — apenas em uso via terminal (CLI), nunca a partir da GUI.
+    if computer_name and not is_local and not credential:
         should_prompt = os.environ.get('CSINFO_PROMPT_CREDS', '0') == '1' or sys.stdin.isatty()
         if should_prompt:
             try:
@@ -538,10 +554,9 @@ def run_powershell(cmd, computer_name=None, timeout=20, retries=2, initial_backo
                 prompt_user = input(f"Credenciais necessárias para {computer_name} (formato DOMAIN\\user): ")
                 if prompt_user:
                     prompt_pwd = getpass.getpass(f"Senha para {prompt_user}: ")
-                    if prompt_pwd is None:
-                        return ""
-                    # tentar novamente com credencial fornecida
-                    return run_powershell(original_cmd, computer_name=computer_name, timeout=timeout, retries=max(2, retries), initial_backoff=initial_backoff, credential=(prompt_user, prompt_pwd))
+                    if prompt_pwd:
+                        # tentar novamente com credencial fornecida (sem reentrar no prompt)
+                        return run_powershell(original_cmd, computer_name=computer_name, timeout=timeout, retries=max(2, retries), initial_backoff=initial_backoff, credential=(prompt_user, prompt_pwd))
             except Exception:
                 pass
     return ""
@@ -555,17 +570,67 @@ def get_machine_name(computer_name=None):
         return computer_name
     return platform.node() or "Desconhecido"
 
+def get_logged_user(computer_name=None):
+    """Retorna o(s) usuário(s) atualmente logado(s) na máquina.
+
+    Usa Win32_ComputerSystem.UserName (sessão de console) e, se vazio, cai para os
+    processos explorer.exe em execução como indicador de sessões interativas — isso
+    também cobre múltiplas sessões RDP simultâneas, caso em que UserName fica vazio.
+    """
+    ps = r'''
+    try {
+        $u = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
+        if ($u) {
+            $u
+        } else {
+            $procs = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue
+            $users = @()
+            foreach ($p in $procs) {
+                try {
+                    $owner = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction SilentlyContinue
+                    if ($owner -and $owner.User) {
+                        $u2 = if ($owner.Domain) { "$($owner.Domain)\$($owner.User)" } else { $owner.User }
+                        if ($users -notcontains $u2) { $users += $u2 }
+                    }
+                } catch {}
+            }
+            if ($users.Count -gt 0) { $users -join ", " } else { "" }
+        }
+    } catch { "" }
+    '''
+    out = run_powershell(ps, computer_name=computer_name)
+    return out.strip() if out and out.strip() else "NÃO OBTIDO"
+
 def get_os_version(computer_name=None):
-    cmd = "(Get-CimInstance Win32_OperatingSystem | Select-Object -Property Caption,Version,OSArchitecture | ConvertTo-Json -Compress)"
+    # Win32_OperatingSystem.Version não inclui o UBR (revisão de build), que é o que
+    # diferencia, por exemplo, 10.0.26100.2314 de 10.0.26100.4351 — informação relevante
+    # para saber o quão atualizado (patches) o sistema está. Ela só existe no registro.
+    cmd = (
+        "(Get-CimInstance Win32_OperatingSystem | Select-Object -Property Caption,Version,OSArchitecture | ConvertTo-Json -Compress); "
+        "(Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' -ErrorAction SilentlyContinue | "
+        "Select-Object DisplayVersion,CurrentBuild,UBR | ConvertTo-Json -Compress)"
+    )
     out = run_powershell(cmd, computer_name=computer_name)
     m_caption = re.search(r'"Caption"\s*:\s*"([^"]+)"', out)
     m_version = re.search(r'"Version"\s*:\s*"([^"]+)"', out)
     m_arch = re.search(r'"OSArchitecture"\s*:\s*"([^"]+)"', out)
+    m_display = re.search(r'"DisplayVersion"\s*:\s*"([^"]+)"', out)
+    m_build = re.search(r'"CurrentBuild"\s*:\s*"([^"]+)"', out)
+    m_ubr = re.search(r'"UBR"\s*:\s*(\d+)', out)
     caption = m_caption.group(1) if m_caption else ""
     version = m_version.group(1) if m_version else ""
     arch = m_arch.group(1) if m_arch else ""
+    display = m_display.group(1) if m_display else ""
+    build = m_build.group(1) if m_build else ""
+    ubr = m_ubr.group(1) if m_ubr else ""
     if caption:
+        if build and ubr:
+            partes = version.split('.') if version else []
+            major_minor = '.'.join(partes[:2]) if len(partes) >= 2 else (version or '10.0')
+            version = f"{major_minor}.{build}.{ubr}"
         result = f"{caption} (Version {version})" if version else caption
+        if display:
+            result += f" [{display}]"
         if arch:
             result += f" - {arch}"
         return result
@@ -589,26 +654,42 @@ def get_disk_info(computer_name=None):
     $disks = @()
     try {
         $physicalDisks = Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue
+
+        # Get-PhysicalDisk (módulo Storage, Windows 8/2012+) reporta MediaType (SSD/HDD/Desconhecido
+        # com precisão), BusType e HealthStatus reais — muito mais confiável que adivinhar pelo nome
+        # do modelo, que na maioria dos NVMe/SSD modernos não contém a palavra "SSD".
+        $pdMap = @{}
+        try {
+            Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object { $pdMap[[string]$_.DeviceId] = $_ }
+        } catch {}
+
         foreach ($disk in $physicalDisks) {
             $model = $disk.Model
             $size = [math]::Round($disk.Size / 1GB, 2)
-            $mediaType = $disk.MediaType
             $interface = $disk.InterfaceType
-            
-            # Tentar determinar se é SSD ou HDD
-            $diskType = "HDD"
-            if ($mediaType -like "*SSD*" -or $model -like "*SSD*" -or $model -like "*Solid State*") {
-                $diskType = "SSD"
-            } elseif ($mediaType -like "*Fixed*" -or $interface -eq "SCSI") {
-                # Usar SMART para detectar SSD (método alternativo)
-                try {
-                    $smartData = Get-WmiObject -Namespace root\wmi -Class MSStorageDriver_FailurePredictData -ErrorAction SilentlyContinue | Where-Object {$_.InstanceName -like "*$($disk.PNPDeviceID)*"}
-                    if ($smartData) {
-                        $diskType = "SSD"
-                    }
-                } catch {}
+            $serial = if ($disk.SerialNumber) { $disk.SerialNumber.Trim() } else { "" }
+
+            $diskType = ""
+            $health = "N/A"
+            $pd = $pdMap[[string]$disk.Index]
+            if ($pd) {
+                if ($pd.MediaType -and $pd.MediaType -ne "Unspecified") { $diskType = [string]$pd.MediaType }
+                if ($pd.BusType) { $interface = [string]$pd.BusType }
+                if ($pd.HealthStatus) { $health = [string]$pd.HealthStatus }
             }
-            
+            if (-not $diskType) {
+                # Fallback para sistemas sem o módulo Storage (Windows 7 / Server 2008 R2):
+                # heurística por nome, sabidamente imprecisa para NVMe/SSD sem "SSD" no modelo.
+                if ($model -like "*SSD*" -or $model -like "*Solid State*" -or $model -like "*NVMe*") {
+                    $diskType = "SSD"
+                } else {
+                    try {
+                        $smartData = Get-WmiObject -Namespace root\wmi -Class MSStorageDriver_FailurePredictData -ErrorAction SilentlyContinue | Where-Object {$_.InstanceName -like "*$($disk.PNPDeviceID)*"}
+                        $diskType = if ($smartData) { "SSD" } else { "HDD" }
+                    } catch { $diskType = "HDD" }
+                }
+            }
+
             # Obter informações de espaço das partições associadas ao disco físico
             $totalUsed = 0
             $totalFree = 0
@@ -662,12 +743,14 @@ def get_disk_info(computer_name=None):
             
             $disks += [PSCustomObject]@{
                 Modelo = $model
+                Serial = $serial
                 Tamanho = "$size GB"
                 EspacoUsado = $espacoUsado
                 EspacoLivre = $espacoLivre
                 Particoes = $particoesInfo
                 Tipo = $diskType
                 Interface = $interface
+                Saude = $health
             }
         }
     } catch {}
@@ -681,16 +764,64 @@ def get_disk_info(computer_name=None):
             parsed = [parsed]
         for disk in parsed:
             modelo = disk.get('Modelo', 'NÃO OBTIDO')
+            serial = disk.get('Serial', '') or 'NÃO OBTIDO'
             tamanho = disk.get('Tamanho', 'NÃO OBTIDO')
             espaco_usado = disk.get('EspacoUsado', 'NÃO OBTIDO')
             espaco_livre = disk.get('EspacoLivre', 'NÃO OBTIDO')
             particoes = disk.get('Particoes', 'NÃO OBTIDO')
             tipo = disk.get('Tipo', 'NÃO OBTIDO')
             interface = disk.get('Interface', 'NÃO OBTIDO')
-            items.append((modelo, tamanho, espaco_usado, espaco_livre, particoes, tipo, interface))
+            saude = disk.get('Saude', 'N/A')
+            items.append((modelo, serial, tamanho, espaco_usado, espaco_livre, particoes, tipo, interface, saude))
     except Exception:
         pass
-    return items or [("NÃO OBTIDO", "NÃO OBTIDO", "NÃO OBTIDO", "NÃO OBTIDO", "NÃO OBTIDO", "NÃO OBTIDO", "NÃO OBTIDO")]
+    return items or [("NÃO OBTIDO", "NÃO OBTIDO", "NÃO OBTIDO", "NÃO OBTIDO", "NÃO OBTIDO", "NÃO OBTIDO", "NÃO OBTIDO", "NÃO OBTIDO", "N/A")]
+
+def get_os_extra_info(computer_name=None):
+    """Uptime/data de instalação/fuso horário, TPM e Secure Boot — nada disso era coletado.
+
+    TPM e Secure Boot são pré-requisitos do Windows 11; uptime alto é um forte indicador de
+    máquina que nunca reinicia para aplicar patches.
+    """
+    ps = r"""
+    $out = [ordered]@{}
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+        if ($os) {
+            if ($os.InstallDate) { $out.InstallDate = $os.InstallDate.ToString("yyyy-MM-dd") }
+            if ($os.LastBootUpTime) {
+                $out.LastBoot = $os.LastBootUpTime.ToString("yyyy-MM-dd HH:mm")
+                $uptime = (Get-Date) - $os.LastBootUpTime
+                $out.UptimeDias = [math]::Round($uptime.TotalDays, 1)
+            }
+        }
+    } catch {}
+    try {
+        $tz = Get-TimeZone -ErrorAction SilentlyContinue
+        if ($tz) { $out.FusoHorario = $tz.Id }
+    } catch {}
+    try {
+        $tpm = Get-Tpm -ErrorAction SilentlyContinue
+        if ($tpm) {
+            $out.TpmPresente = $tpm.TpmPresent
+            $out.TpmAtivado = $tpm.TpmEnabled
+        }
+    } catch {}
+    try {
+        $out.SecureBoot = [bool](Confirm-SecureBootUEFI -ErrorAction Stop)
+    } catch {
+        $out.SecureBoot = $null
+    }
+    $out | ConvertTo-Json -Compress
+    """
+    out = run_powershell(ps, computer_name=computer_name)
+    try:
+        parsed = json.loads(out) if out else {}
+        if isinstance(parsed, list):
+            parsed = parsed[0] if parsed else {}
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
 
 def get_windows_activation_status(computer_name=None):
     try:
@@ -746,58 +877,43 @@ def get_windows_activation_status(computer_name=None):
         return f"ERRO: {str(e)}"
 
 def get_office_activation_status(computer_name=None):
+    # Nota: a versão anterior instanciava New-Object -ComObject "Word.Application" (etc.)
+    # para "testar" a ativação. Isso é lento, pode deixar processos do Office órfãos, pode
+    # disparar diálogos de reparo/licença em instalações quebradas (travando a coleta em
+    # sessão não-interativa), e "conseguir abrir o Word" não prova ativação. A licença real
+    # é consultada via SoftwareLicensingProduct (mesma API do slmgr/ospp), sem abrir nada.
     try:
-        ps_command = '''
+        ps_command = r'''
         try {
-            # Verificar Office através do registro
-            $officeApps = @("Word", "Excel", "PowerPoint", "Outlook")
-            $activated = $false
-            
-            foreach ($app in $officeApps) {
-                try {
-                    $comObject = New-Object -ComObject "$app.Application"
-                    if ($comObject) {
-                        $activated = $true
-                        $comObject.Quit()
-                        break
-                    }
-                } catch {}
+            $officeAppId = "0ff1ce15-a989-479d-af46-f275c6370663"  # ApplicationId do Office 2013+/365
+            $products = Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationId='$officeAppId'" -ErrorAction SilentlyContinue |
+                        Where-Object { $_.PartialProductKey }
+            if (-not $products) {
+                $products = Get-CimInstance SoftwareLicensingProduct -ErrorAction SilentlyContinue |
+                            Where-Object { $_.Name -like "Office*" -and $_.PartialProductKey }
             }
-            
-            if ($activated) {
-                "Ativado"
+            if ($products) {
+                $p = $products | Select-Object -First 1
+                switch ($p.LicenseStatus) {
+                    1 { "Ativado" }
+                    2 { "Período de carência (OOB)" }
+                    3 { "Período de carência (OOT)" }
+                    4 { "Carência - cópia não genuína" }
+                    5 { "Notificação" }
+                    6 { "Carência estendida" }
+                    default { "Não ativado" }
+                }
             } else {
-                # Método alternativo: verificar chaves de ativação no registro
-                $regPaths = @(
-                    "HKLM:\\SOFTWARE\\Microsoft\\Office\\*\\Registration",
-                    "HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Office\\*\\Registration"
-                )
-                
-                $foundActivation = $false
-                foreach ($path in $regPaths) {
-                    try {
-                        $items = Get-ChildItem $path -ErrorAction SilentlyContinue
-                        if ($items) {
-                            $foundActivation = $true
-                            break
-                        }
-                    } catch {}
-                }
-                
-                if ($foundActivation) {
-                    "Possivelmente ativado"
-                } else {
-                    "Não detectado"
-                }
+                "Office não instalado ou sem licença detectável"
             }
         } catch {
             "NÃO OBTIDO"
         }
         '''
-        
+
         result = run_powershell(ps_command, computer_name=computer_name)
         return result.strip() if result and result.strip() else "NÃO OBTIDO"
-    except:
+    except Exception:
         return "NÃO OBTIDO"
 
 def is_domain_computer(computer_name=None):
@@ -878,6 +994,43 @@ def get_motherboard_info(computer_name=None):
         return fabricante, modelo, serial
     except Exception:
         return "", "", "NÃO OBTIDO"
+
+def get_system_identification(computer_name=None):
+    """Identificação do equipamento (fabricante, modelo, número de série/service tag, BIOS).
+
+    Esses dados nunca eram coletados: só existia o serial da placa-mãe. Em um relatório de
+    inventário, o service tag/serial do equipamento e o modelo do fabricante costumam ser
+    o principal identificador usado por fabricantes e suporte (ex.: Dell, HP, Lenovo).
+    """
+    ps = r"""
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+        $bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue
+        $prod = Get-CimInstance Win32_ComputerSystemProduct -ErrorAction SilentlyContinue
+        $enclosure = Get-CimInstance Win32_SystemEnclosure -ErrorAction SilentlyContinue
+        $biosData = ""
+        if ($bios -and $bios.ReleaseDate) {
+            try { $biosData = $bios.ReleaseDate.ToString("yyyy-MM-dd") } catch {}
+        }
+        [PSCustomObject]@{
+            Fabricante = $cs.Manufacturer
+            Modelo = $cs.Model
+            NumeroSerie = $bios.SerialNumber
+            SerialGabinete = if ($enclosure -and $enclosure.SerialNumber) { $enclosure.SerialNumber } else { "" }
+            BiosVersao = $bios.SMBIOSBIOSVersion
+            BiosData = $biosData
+            UUID = $prod.UUID
+        } | ConvertTo-Json -Compress
+    } catch { "NÃO OBTIDO" }
+    """
+    out = run_powershell(ps, computer_name=computer_name)
+    try:
+        parsed = json.loads(out) if out else {}
+        if isinstance(parsed, list):
+            parsed = parsed[0] if parsed else {}
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
 
 def get_monitor_infos(computer_name=None):
         ps = r"""
@@ -1161,6 +1314,20 @@ def get_processor_info(computer_name=None):
     except Exception:
         return []
 
+def get_memory_slots_summary(computer_name=None):
+    """Total de slots de memória vs. slots ocupados — decisivo para saber se cabe upgrade
+    de RAM sem trocar módulos existentes. Nunca era coletado."""
+    cmd = "(Get-CimInstance Win32_PhysicalMemoryArray | Select-Object -ExpandProperty MemoryDevices | Measure-Object -Sum).Sum"
+    total = run_powershell(cmd, computer_name=computer_name)
+    cmd2 = "(Get-CimInstance Win32_PhysicalMemory | Measure-Object).Count"
+    usados = run_powershell(cmd2, computer_name=computer_name)
+    try:
+        total_i = int(total.strip()) if total and total.strip().isdigit() else None
+        usados_i = int(usados.strip()) if usados and usados.strip().isdigit() else None
+        return total_i, usados_i
+    except Exception:
+        return None, None
+
 def get_memory_modules_info(computer_name=None):
     ps = r"""
     $memoryModules = @()
@@ -1241,20 +1408,46 @@ def get_video_cards_info(computer_name=None):
     
     try {
         $cards = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue
-        
+
+        # Win32_VideoController.AdapterRAM é um inteiro de 32 bits: satura em 4GB e reporta
+        # valores incorretos para a maioria das GPUs dedicadas atuais. O valor real e sem
+        # esse limite fica em HardwareInformation.qwMemorySize, no registro, por instância
+        # de driver de vídeo instalada.
+        $memByDriver = @{}
+        try {
+            $classPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            $subkeys = Get-ChildItem $classPath -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d+$' }
+            foreach ($sk in $subkeys) {
+                $props = Get-ItemProperty -Path $sk.PSPath -ErrorAction SilentlyContinue
+                $qw = $props.'HardwareInformation.qwMemorySize'
+                $desc = $props.DriverDesc
+                # 0xFFFFFFFF é um valor-sentinela usado por alguns drivers para "desconhecido"
+                if ($desc -and $qw -and $qw -gt 0 -and $qw -ne 0xFFFFFFFF) {
+                    $memByDriver[$desc] = $qw
+                }
+            }
+        } catch {}
+
         foreach ($card in $cards) {
             $name = $card.Name
             $manufacturer = $card.AdapterCompatibility
             $memory = "N/A"
             $driver = $card.DriverVersion
             $type = "Desconhecido"
-            
-            # Determinar memória de vídeo
-            if ($card.AdapterRAM -and $card.AdapterRAM -gt 0) {
-                $memoryGB = [math]::Round($card.AdapterRAM / 1GB, 2)
+
+            # Determinar memória de vídeo: preferir o valor do registro (sem limite de 4GB);
+            # cair para AdapterRAM só quando não houver correspondência no registro.
+            $memBytes = 0
+            if ($name -and $memByDriver.ContainsKey($name)) {
+                $memBytes = $memByDriver[$name]
+            } elseif ($card.AdapterRAM -and $card.AdapterRAM -gt 0) {
+                $memBytes = $card.AdapterRAM
+            }
+            if ($memBytes -gt 0) {
+                $memoryGB = [math]::Round($memBytes / 1GB, 2)
                 $memory = "$memoryGB GB"
             }
-            
+
             # Tentar determinar se é onboard ou offboard
             if ($name -like "*Intel*" -and ($name -like "*HD Graphics*" -or $name -like "*UHD Graphics*" -or $name -like "*Iris*")) {
                 $type = "Onboard (Integrada)"
@@ -1334,108 +1527,112 @@ def get_logical_drives_info(computer_name=None):
 def get_admin_users(computer_name=None):
     ps = r"""
     $adminUsers = @()
-    
+    $sortedUsers = @()
+
     try {
         # Obter membros do grupo de administradores
         $adminGroup = Get-LocalGroup -Name "Administradores" -ErrorAction SilentlyContinue
         if (-not $adminGroup) {
             $adminGroup = Get-LocalGroup -Name "Administrators" -ErrorAction SilentlyContinue
         }
-        
+
         if ($adminGroup) {
             $members = Get-LocalGroupMember -Group $adminGroup -ErrorAction SilentlyContinue
             foreach ($member in $members) {
                 $name = $member.Name
-                $objectClass = $member.ObjectClass
-                $principalSource = $member.PrincipalSource
-                
-                # Remover o nome do computador/domínio do nome do usuário
-                if ($name -like "*\\*") {
+                $source = if ($member.PrincipalSource) { $member.PrincipalSource.ToString() } else { "" }
+
+                # Remover o nome do computador/domínio do nome do usuário, mas manter a origem
+                # (nota: -like usa backslash literal, sem escape — um único "\" já é o separador)
+                if ($name -like "*\*") {
                     $name = ($name -split "\\")[-1]
                 }
-                
-                $adminUsers += $name
+
+                $adminUsers += [PSCustomObject]@{ Name = $name; Origem = $source }
             }
         }
-        
+
         # Ordenar por nome em ordem crescente e remover duplicatas
-        $sortedUsers = $adminUsers | Sort-Object | Get-Unique
-        
+        $sortedUsers = $adminUsers | Sort-Object Name -Unique
+
     } catch {
-        # Método alternativo usando WMI se o método acima falhar
+        # Método alternativo usando WMI se o cmdlet Get-LocalGroup não existir (sistemas antigos)
         try {
             $group = Get-WmiObject -Class Win32_Group -Filter "Name='Administrators' OR Name='Administradores'" -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($group) {
                 $members = Get-WmiObject -Class Win32_GroupUser -ErrorAction SilentlyContinue | Where-Object { $_.GroupComponent -like "*$($group.Name)*" }
                 foreach ($member in $members) {
                     $userPath = $member.PartComponent
-                    if ($userPath -match 'Name="([^"]+)"') {
-                        $userName = $matches[1]
-                        $sortedUsers += $userName
+                    if ($userPath -match 'Domain="([^"]+)".*Name="([^"]+)"') {
+                        $sortedUsers += [PSCustomObject]@{ Name = $matches[2]; Origem = $matches[1] }
+                    } elseif ($userPath -match 'Name="([^"]+)"') {
+                        $sortedUsers += [PSCustomObject]@{ Name = $matches[1]; Origem = "" }
                     }
                 }
-                $sortedUsers = $sortedUsers | Sort-Object | Get-Unique
+                $sortedUsers = $sortedUsers | Sort-Object Name -Unique
             }
         } catch {
             $sortedUsers = @()
         }
     }
-    
+
     $sortedUsers | ConvertTo-Json -Compress
     """
     out = run_powershell(ps, computer_name=computer_name)
     try:
         parsed = json.loads(out) if out else []
-        if isinstance(parsed, str):
-            return [parsed]  # Se retornou apenas um usuário como string
+        if isinstance(parsed, dict):
+            parsed = [parsed]
         return parsed if parsed else []
     except Exception:
         return []
 
 def get_installed_software(computer_name=None):
+    # Nota: a versão anterior só lia HKLM (software para todos os usuários) e filtrava por
+    # nome (excluindo qualquer coisa com "Update"/"Redistributable"), o que descartava tanto
+    # software instalado por usuário (Chrome, Teams, VS Code, Zoom, Discord — que gravam em
+    # HKCU, não HKLM) quanto programas legítimos cujo nome contém essas palavras (ex.:
+    # "SQL Server Management Studio Update", runtimes VC++). Agora lê HKCU também e filtra
+    # por SystemComponent/ParentKeyName (os marcadores reais de "isto é um patch, não um
+    # programa"), não por substring do nome.
     ps = r"""
     $softwareList = @()
-    
+
     try {
         $uninstallKeys = @(
-            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+            @{ Path = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"; Escopo = "Máquina" },
+            @{ Path = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"; Escopo = "Máquina" },
+            @{ Path = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"; Escopo = "Usuário" }
         )
-        
-        foreach ($key in $uninstallKeys) {
-            $programs = Get-ItemProperty $key -ErrorAction SilentlyContinue
+
+        foreach ($entry in $uninstallKeys) {
+            $programs = Get-ItemProperty $entry.Path -ErrorAction SilentlyContinue
             foreach ($program in $programs) {
                 $displayName = $program.DisplayName
-                $version = $program.DisplayVersion
-                $publisher = $program.Publisher
-                
-                if ($displayName -and $displayName.Trim() -ne "") {
-                    # Filtrar alguns itens desnecessários
-                    if ($displayName -notlike "*Update*" -and 
-                        $displayName -notlike "*Hotfix*" -and
-                        $displayName -notlike "*Security Update*" -and
-                        $displayName -notlike "KB*" -and
-                        $displayName -ne "Microsoft Visual C++ 2019 X64 Additional Runtime" -and
-                        $displayName -notlike "*Redistributable*") {
-                        
-                        $softwareList += [PSCustomObject]@{
-                            Name = $displayName
-                            Version = if ($version) { $version } else { "N/A" }
-                            Publisher = if ($publisher) { $publisher } else { "N/A" }
-                        }
-                    }
+                if (-not $displayName -or $displayName.Trim() -eq "") { continue }
+                if ($displayName -match '^KB\d+') { continue }         # hotfix isolado
+                if ($program.SystemComponent -eq 1) { continue }        # componente interno, não um programa
+                if ($program.ParentKeyName) { continue }                # entrada filha de outro instalador (patch)
+                if ($program.ReleaseType -eq "Hotfix" -or $program.ReleaseType -eq "Security Update") { continue }
+
+                $softwareList += [PSCustomObject]@{
+                    Name = $displayName
+                    Version = if ($program.DisplayVersion) { $program.DisplayVersion } else { "N/A" }
+                    Publisher = if ($program.Publisher) { $program.Publisher } else { "N/A" }
+                    Escopo = $entry.Escopo
+                    InstallDate = if ($program.InstallDate) { $program.InstallDate } else { "" }
                 }
             }
         }
-        
-        # Remover duplicatas e ordenar por nome
+
+        # Remover duplicatas (mesmo nome pode aparecer em HKLM 32/64 bits) e ordenar por nome
         $uniqueSoftware = $softwareList | Group-Object Name | ForEach-Object { $_.Group | Select-Object -First 1 }
         $sortedSoftware = $uniqueSoftware | Sort-Object Name
-        
+
     } catch {
         $sortedSoftware = @()
     }
-    
+
     $sortedSoftware | ConvertTo-Json -Compress
     """
     out = run_powershell(ps, computer_name)
@@ -1459,23 +1656,28 @@ def get_antivirus_info(computer_name=None):
         foreach ($av in $antivirusProducts) {
             $name = $av.displayName
             $state = $av.productState
-            
-            # Decodificar o estado do produto
+
+            # Decodificar productState (WSC_SECURITY_PRODUCT_STATE): os 6 dígitos hex
+            # representam Provider|State|SignatureStatus. O 2º par de dígitos indica se
+            # o produto está ativado (10/11) ou desativado (00/01); o 3º indica se a
+            # assinatura de vírus está desatualizada (diferente de 00).
             $hex = [Convert]::ToString($state, 16).PadLeft(6, "0")
-            $s2 = $hex.Substring(2,2) 
-            
-            $enabled = "Desconhecido"
-            
-            # Verificar se está ativado (bit 4 e 5)
-            if ([Convert]::ToInt32($s2, 16) -band 0x10) {
-                $enabled = "Ativado"
-            } elseif ([Convert]::ToInt32($s2, 16) -band 0x00) {
-                $enabled = "Desativado"
+            $statusByte = $hex.Substring(2,2)
+            $signatureByte = $hex.Substring(4,2)
+
+            $enabled = switch ($statusByte) {
+                "10" { "Ativado" }
+                "11" { "Ativado" }
+                "00" { "Desativado" }
+                "01" { "Desativado" }
+                default { "Desconhecido" }
             }
-            
+            $assinatura = if ($signatureByte -eq "00") { "Atualizada" } else { "Desatualizada" }
+
             $antivirusList += [PSCustomObject]@{
                 Name = $name
                 Enabled = $enabled
+                Assinatura = $assinatura
             }
         }
     } catch {}
@@ -1556,6 +1758,7 @@ def get_antivirus_info(computer_name=None):
             $uniqueList += [PSCustomObject]@{
                 Name = $cleanName
                 Enabled = $av.Enabled
+                Assinatura = $av.Assinatura
             }
         }
     }
@@ -1658,11 +1861,11 @@ def get_installed(computer_name=None):
 def get_winupdate(computer_name=None):
     return get_windows_update_status(computer_name=computer_name)
 def is_laptop(computer_name=None):
-    # 1) verificar Win32_Battery (se existir, provavelmente notebook)
-    out = run_powershell("Get-CimInstance Win32_Battery | ConvertTo-Json -Compress", computer_name=computer_name)
-    if out and out.strip() != "null":
-        return True
-    # 2) verificar ChassisTypes em Win32_SystemEnclosure (valores que indicam portátil: 8,9,10,14)
+    # 1) ChassisTypes em Win32_SystemEnclosure (valores que indicam portátil: 8,9,10,14) é o
+    # sinal mais confiável e não depende de nada mais estar acessível.
+    # Nota: a versão anterior só confirmava notebook se houvesse monitor detectado via
+    # WmiMonitorID — mas essa classe não responde via WinRM/RDP em muitos cenários, então
+    # notebooks acessados remotamente ou via RDP eram classificados como Desktop.
     cmd = "(Get-CimInstance Win32_SystemEnclosure | Select-Object -ExpandProperty ChassisTypes | ConvertTo-Json -Compress)"
     out2 = run_powershell(cmd, computer_name=computer_name)
     try:
@@ -1670,21 +1873,59 @@ def is_laptop(computer_name=None):
         if isinstance(arr, int):
             arr = [arr]
         for v in arr:
-            if int(v) in (8,9,10,14):  # Portable/Laptop/Notebook/SubNotebook
-                # Para evitar falsos positivos em servidores/headless, só considerar portátil
-                # se houver pelo menos um monitor detectado (notebooks normalmente reportam monitores)
-                try:
-                    mons = get_monitor_infos(computer_name)
-                    # mons retorna lista de dicts ou lista vazia; considerar portátil apenas se houver monitores válidos
-                    if mons and any(m and (m.get('Fabricante') or m.get('Modelo') or m.get('Serial')) for m in mons):
-                        return True
-                    # caso contrário, não assumir portátil apenas pelo chassi
-                except Exception:
-                    # se não for possível obter monitores, assumir conservadoramente que NÃO é laptop
-                    pass
+            if int(v) in (8, 9, 10, 14):  # Portable/Laptop/Notebook/SubNotebook
+                return True
     except Exception:
         pass
+    # 2) fallback: presença de bateria (Win32_Battery) também indica notebook
+    out = run_powershell("Get-CimInstance Win32_Battery | ConvertTo-Json -Compress", computer_name=computer_name)
+    if out and out.strip() != "null" and out.strip() != "":
+        return True
     return False
+
+def get_battery_health(computer_name=None):
+    """Saúde da bateria (capacidade de projeto vs. atual) para notebooks — nunca era
+    coletado; só se usava Win32_Battery como sinal booleano para decidir notebook/desktop.
+    """
+    ps = r"""
+    $out = [ordered]@{}
+    try {
+        $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($bat) {
+            $out.Status = switch ($bat.BatteryStatus) {
+                1 { "Descarregando" }
+                2 { "Conectado (CA) - carga completa" }
+                3 { "Totalmente carregada" }
+                4 { "Baixa" }
+                5 { "Crítica" }
+                6 { "Carregando" }
+                7 { "Carregando - alta" }
+                8 { "Carregando - baixa" }
+                9 { "Carregando - crítica" }
+                10 { "Desconhecida" }
+                11 { "Sem bateria instalada" }
+                default { "Desconhecido" }
+            }
+            $out.CargaAtual = $bat.EstimatedChargeRemaining
+        }
+    } catch {}
+    try {
+        $design = (Get-CimInstance -Namespace root\wmi -Class BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1).DesignedCapacity
+        $full = (Get-CimInstance -Namespace root\wmi -Class BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1).FullChargedCapacity
+        if ($design -and $full -and $design -gt 0) {
+            $out.SaudePercentual = [math]::Round(($full / $design) * 100, 1)
+        }
+    } catch {}
+    $out | ConvertTo-Json -Compress
+    """
+    out = run_powershell(ps, computer_name=computer_name)
+    try:
+        parsed = json.loads(out) if out else {}
+        if isinstance(parsed, list):
+            parsed = parsed[0] if parsed else {}
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
 
 def get_chassis_type_name(computer_name=None):
     """Retorna um nome legível baseado no(s) ChassisTypes retornado(s) pelo WMI.
@@ -1762,6 +2003,78 @@ def remove_duplicate_lines(lines):
     
     return filtered_lines
 
+def _get_app_version():
+    """Resolve a versão do app para exibir no cabeçalho dos relatórios (TXT/PDF).
+
+    Antes, TXT e PDF liam só `csinfo.__version__` — um atributo que csinfo_gui.py
+    injeta em tempo de execução via `csinfo.__version__ = __version__`. Isso falha
+    silenciosamente (mostrando "vdesconhecida") sempre que o `csinfo` que o front-end
+    enxerga não é o mesmo objeto de módulo que `import csinfo` retorna aqui dentro —
+    o que acontece no caminho de fallback do executável empacotado (csinfo_gui.py cria
+    um "shim" próprio quando o `import csinfo` normal falha no bundle do PyInstaller, e
+    define a versão nesse shim, não em sys.modules['csinfo']).
+
+    Por isso, além de respeitar uma injeção explícita (para não quebrar quem já
+    depende dela), tentamos importar o módulo `version` diretamente — isso funciona
+    tanto rodando a partir do código-fonte quanto dentro do executável empacotado em
+    modo onefile, onde version.py é compilado para dentro do arquivo .pyz e NÃO existe
+    como arquivo solto em sys._MEIPASS (por isso uma tentativa anterior de procurar
+    version.py como arquivo em disco falhava sempre no .exe). Como último recurso,
+    ainda tentamos ler version.py do disco, útil só em cenários incomuns de execução
+    a partir do código-fonte.
+    """
+    try:
+        import csinfo as _cs
+        v = getattr(_cs, '__version__', None)
+        if v:
+            return str(v)
+    except Exception:
+        pass
+
+    try:
+        import importlib
+        mod = importlib.import_module('version')
+        v = getattr(mod, '__version__', None)
+        if v:
+            return str(v)
+    except Exception:
+        pass
+
+    candidates = []
+    try:
+        if getattr(sys, 'frozen', False):
+            meip = getattr(sys, '_MEIPASS', None)
+            if meip:
+                candidates.append(os.path.join(meip, 'version.py'))
+            try:
+                candidates.append(os.path.join(os.path.dirname(sys.executable), 'version.py'))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        candidates.append(os.path.join(os.path.dirname(__file__), '..', 'version.py'))
+        candidates.append(os.path.join(os.getcwd(), 'version.py'))
+    except Exception:
+        pass
+
+    seen = set()
+    for cand in candidates:
+        try:
+            cand = os.path.normpath(cand)
+            if not cand or cand in seen:
+                continue
+            seen.add(cand)
+            if os.path.exists(cand):
+                with open(cand, 'r', encoding='utf-8') as fh:
+                    txt = fh.read()
+                m = re.search(r"__version__\s*=\s*['\"]([^'\"]+)['\"]", txt)
+                if m:
+                    return m.group(1)
+        except Exception:
+            continue
+    return None
+
 def write_report(path, lines, include_debug=False):
     # Remove duplicidades antes de escrever
     filtered_lines = remove_duplicate_lines(lines)
@@ -1773,11 +2086,7 @@ def write_report(path, lines, include_debug=False):
         # remove control chars 0x00-0x1F and 0x7F-0x9F
         return re.sub(r'[\x00-\x1f\x7f-\x9f]', '', t)
     # Cabeçalho com versão e data
-    try:
-        import csinfo as _cs
-        ver = getattr(_cs, '__version__', None)
-    except Exception:
-        ver = None
+    ver = _get_app_version()
     # Novo cabeçalho conforme solicitado:
     # CEOsoftware Sistemas
     # CSInfo - Inventário de hardware e software - v{versão}
@@ -2279,11 +2588,7 @@ def write_pdf_report(path, lines, computer_name):
             canvas_obj.setFillColor(colors.navy)
             canvas_obj.setFont("Helvetica-Bold", 11)
             canvas_obj.drawCentredString(A4[0] / 2, y_title, "CSInfo - Inventário de hardware e software")
-            try:
-                import csinfo as _cs
-                _ver = getattr(_cs, '__version__', None)
-            except Exception:
-                _ver = None
+            _ver = _get_app_version()
             ver_text = f"v{_ver}" if _ver else "vdesconhecida"
             try:
                 canvas_obj.setFont("Helvetica", 8)
@@ -2429,7 +2734,14 @@ def write_pdf_report(path, lines, computer_name):
                 return ""
             txt = str(text)
             txt = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', txt)
-            return (txt.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;').replace("'", '&#39;'))
+            txt = (txt.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;').replace("'", '&#39;'))
+            # A fonte Helvetica usada no PDF (WinAnsiEncoding) não tem glifos de emoji —
+            # apareceriam quebrados. Trocar por marcador colorido em texto (a substituição
+            # roda depois do escape acima, então as tags <font> abaixo não são escapadas).
+            txt = txt.replace('🟢', '<font color="green">[Ativo]</font>')
+            txt = txt.replace('🔴', '<font color="red">[Parado]</font>')
+            txt = txt.replace('🟡', '<font color="#CC8800">[Atenção]</font>')
+            return txt
 
 
         # IDENTIFICAÇÃO
@@ -3279,8 +3591,8 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     network_details = get_network_details(computer_name)
     firewall_status = get_firewall_status(computer_name)
     windows_update_status = get_windows_update_status(computer_name)
-    running_processes = get_running_processes(computer_name)
     critical_services = get_critical_services(computer_name)
+    bitlocker_status = get_bitlocker_status(computer_name)
     firewall_controller = get_firewall_controller(computer_name)
     modo_gui = export_type is not None or barra_callback is not None
     # Inicializar flags de geração
@@ -3371,14 +3683,10 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     if not computer_name or computer_name.lower() == machine.lower():
         usuario_logado = getpass.getuser()
     else:
-        import importlib.util, sys
-        mod_name = "network_discovery"
-        mod_path = os.path.join(os.path.dirname(__file__), "network_discovery.py")
-        spec = importlib.util.spec_from_file_location(mod_name, mod_path)
-        network_discovery = importlib.util.module_from_spec(spec)
-        sys.modules[mod_name] = network_discovery
-        spec.loader.exec_module(network_discovery)
-        usuario_logado = network_discovery.get_logged_user(machine)
+        try:
+            usuario_logado = get_logged_user(computer_name)
+        except Exception:
+            usuario_logado = "NÃO OBTIDO"
     safe_name = safe_filename(machine)
     # Se houver apelido (machine_alias), use o padrão Info_maquina_<apelido>_<nomemaquina>.txt
     if machine_alias and str(machine_alias).strip():
@@ -3417,8 +3725,37 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     
     # INFORMAÇÕES DO SISTEMA
     add_line("INFORMAÇÕES DO SISTEMA")
+
+    # Identificação do equipamento (fabricante, modelo, service tag, BIOS) — nunca era coletada
+    sysid = get_system_identification(computer_name)
+    fabricante_eq = padrao(sysid.get('Fabricante', ''))
+    modelo_eq = padrao(sysid.get('Modelo', ''))
+    numero_serie_eq = padrao(sysid.get('NumeroSerie', ''))
+    add_line(f"Fabricante: {fabricante_eq} | Modelo: {modelo_eq}")
+    add_line(f"Número de série (service tag): {numero_serie_eq}")
+    bios_versao = sysid.get('BiosVersao', '')
+    bios_data = sysid.get('BiosData', '')
+    if bios_versao or bios_data:
+        add_line(f"BIOS: {padrao(bios_versao)} | Data: {padrao(bios_data)}")
+    add_line("")
+
     add_line(f"Versão do sistema operacional: {get_os_version(computer_name)}"); barra_progresso(4)
     add_line(f"  Status do sistema operacional: {get_windows_activation_status(computer_name)}"); barra_progresso(5)
+
+    # Uptime, TPM e Secure Boot — requisitos e indicadores relevantes, nunca coletados
+    os_extra = get_os_extra_info(computer_name)
+    if os_extra.get('LastBoot'):
+        uptime_dias = os_extra.get('UptimeDias', '')
+        add_line(f"  Último boot: {os_extra.get('LastBoot')} (uptime: {uptime_dias} dias)")
+    if os_extra.get('InstallDate'):
+        add_line(f"  Data de instalação do SO: {os_extra.get('InstallDate')}")
+    tpm_presente = os_extra.get('TpmPresente')
+    if tpm_presente is not None:
+        tpm_txt = 'Presente e ativado' if os_extra.get('TpmAtivado') else ('Presente, desativado' if tpm_presente else 'Ausente')
+        add_line(f"  TPM: {tpm_txt}")
+    secure_boot = os_extra.get('SecureBoot')
+    if secure_boot is not None:
+        add_line(f"  Secure Boot: {'Ativado' if secure_boot else 'Desativado'}")
     add_line("")  # Linha em branco após Windows
     add_line(f"Versão do Office: {get_office_version(computer_name)}"); barra_progresso(6)
     add_line(f"  Status do Office: {get_office_activation_status(computer_name)}"); barra_progresso(7)
@@ -3443,7 +3780,9 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
         for idx, av in enumerate(antivirus_list, start=1):
             name = padrao(av.get('Name', ''))
             enabled = padrao(av.get('Enabled', ''))
-            add_line(f"Antivírus {idx}: {name} | Status: {enabled}")
+            assinatura = av.get('Assinatura', '')
+            sufixo = f" | Assinatura: {assinatura}" if assinatura else ""
+            add_line(f"Antivírus {idx}: {name} | Status: {enabled}{sufixo}")
     else:
         add_line("Antivírus: NÃO DETECTADO")
     add_line("")  # Linha em branco após Antivírus
@@ -3473,6 +3812,10 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
             add_line(f"    Fabricante: {manufacturer}")
     else:
         add_line("  Pentes de Memória: NÃO OBTIDO")
+    total_slots, slots_usados = get_memory_slots_summary(computer_name)
+    if total_slots:
+        livres = max(total_slots - (slots_usados or 0), 0)
+        add_line(f"  Slots de memória: {slots_usados}/{total_slots} ocupados | {livres} livre(s)")
     add_line("")  # Linha em branco após Memória
     barra_progresso(12)
     
@@ -3500,9 +3843,10 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     # DISCOS
     disks = get_disk_info(computer_name)
     if disks:
-        for idx, (modelo, tamanho, espaco_usado, espaco_livre, particoes, tipo, interface) in enumerate(disks, start=1):
+        for idx, (modelo, serial, tamanho, espaco_usado, espaco_livre, particoes, tipo, interface, saude) in enumerate(disks, start=1):
             add_line(f"Disco {idx}: {padrao(modelo)} | Tamanho: {padrao(tamanho)}")
-            add_line(f"  Tipo: {padrao(tipo)} | Interface: {padrao(interface)}")
+            add_line(f"  Tipo: {padrao(tipo)} | Interface: {padrao(interface)} | Saúde: {padrao(saude)}")
+            add_line(f"  Serial: {padrao(serial)}")
     else:
         add_line("Disco: NÃO OBTIDO")
     barra_progresso(14)
@@ -3549,12 +3893,25 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     lines.append("")  # Linha em branco após monitores
     barra_progresso(16)
 
-    # TECLADO
-    has_keyboard, has_mouse = get_keyboard_mouse_status(computer_name)
-    lines.append(f"Teclado conectado: {'SIM' if has_keyboard else 'NÃO'}")
-    
-    # MOUSE
-    lines.append(f"Mouse conectado: {'SIM' if has_mouse else 'NÃO'}")
+    # TECLADO E MOUSE
+    # Nota: a versão anterior só informava SIM/NÃO (get_keyboard_mouse_status). A função
+    # get_devices_by_class() já existia e lista modelo/serial (como já é feito para
+    # impressoras), mas não era usada aqui — regressão em relação à versão em csinfo_cli.py.
+    keyboards = get_devices_by_class("Keyboard", computer_name)
+    if keyboards and keyboards[0][0] != "NÃO OBTIDO":
+        for idx, (name, serial, fabricante, modelo) in enumerate(keyboards, start=1):
+            lines.append(f"Teclado {idx}: {padrao(name)} | Serial/ID: {padrao(serial)}")
+    else:
+        has_keyboard, _ = get_keyboard_mouse_status(computer_name)
+        lines.append(f"Teclado conectado: {'SIM' if has_keyboard else 'NÃO'}")
+
+    mice = get_devices_by_class("Mouse", computer_name)
+    if mice and mice[0][0] != "NÃO OBTIDO":
+        for idx, (name, serial, fabricante, modelo) in enumerate(mice, start=1):
+            lines.append(f"Mouse {idx}: {padrao(name)} | Serial/ID: {padrao(serial)}")
+    else:
+        _, has_mouse = get_keyboard_mouse_status(computer_name)
+        lines.append(f"Mouse conectado: {'SIM' if has_mouse else 'NÃO'}")
     lines.append("")  # Linha em branco após teclado/mouse
     barra_progresso(17)
 
@@ -3562,6 +3919,20 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     fabricante_mb, modelo_mb, serial_mb = get_motherboard_info(computer_name)
     lines.append(f"Placa mãe: {padrao(fabricante_mb)} | Modelo: {padrao(modelo_mb)} | Serial: {padrao(serial_mb)}")
     lines.append("")  # Linha em branco após placa mãe
+
+    # BATERIA (apenas notebooks) — antes só se usava a presença de bateria como sinal
+    # booleano para decidir Notebook/Desktop; a saúde/capacidade nunca era reportada.
+    bat = get_battery_health(computer_name)
+    if bat and bat.get('Status') and bat.get('Status') != 'Sem bateria instalada':
+        saude = bat.get('SaudePercentual')
+        carga = bat.get('CargaAtual')
+        partes = [f"Status: {padrao(bat.get('Status'))}"]
+        if carga is not None:
+            partes.append(f"Carga: {carga}%")
+        if saude is not None:
+            partes.append(f"Saúde: {saude}% da capacidade de projeto")
+        lines.append("Bateria: " + " | ".join(partes))
+        lines.append("")
     barra_progresso(18)
 
     # PLACA DE REDE
@@ -3609,12 +3980,17 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     if network_details:
         for idx, net in enumerate(network_details, start=1):
             ip = padrao(net.get('IP', ''))
+            mascara = net.get('Mascara', '')
             gw = padrao(net.get('Gateway', ''))
             dns = padrao(net.get('DNS', ''))
             mac = padrao(net.get('MAC', ''))
             desc = padrao(net.get('Descricao', ''))
+            dhcp = net.get('DHCP', '')
             lines.append(f"Adaptador {idx}: {desc}")
-            lines.append(f"  IP: {ip} | Gateway: {gw} | DNS: {dns} | MAC: {mac}")
+            ip_txt = f"{ip}/{mascara}" if mascara else ip
+            lines.append(f"  IP: {ip_txt} | Gateway: {gw} | DNS: {dns} | MAC: {mac}")
+            if dhcp:
+                lines.append(f"  DHCP: {dhcp}")
     else:
         lines.append("Informações de rede: NÃO OBTIDO")
 
@@ -3632,8 +4008,37 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     # Controle externo do firewall
     if firewall_controller and firewall_controller != "Windows Firewall (padrão)" and firewall_controller != "NÃO OBTIDO":
         lines.append(f"Firewall controlado por: {firewall_controller}")
-    # Espaço de uma linha antes do Windows Update
     lines.append("")
+
+    # BitLocker
+    lines.append("BitLocker:")
+    if bitlocker_status:
+        for vol in bitlocker_status:
+            unidade = padrao(vol.get('Unidade', ''))
+            protegido = padrao(vol.get('Protegido', ''))
+            status = padrao(vol.get('Status', ''))
+            percentual = vol.get('Percentual', None)
+            sufixo = f" | Criptografado: {percentual}%" if percentual is not None else ""
+            unidade_txt = unidade.rstrip(':') if isinstance(unidade, str) else unidade
+            lines.append(f"  Unidade {unidade_txt}: Proteção {protegido} | {status}{sufixo}")
+    else:
+        lines.append("  NÃO OBTIDO (ou BitLocker não disponível nesta edição do Windows)")
+    lines.append("")
+
+    # Serviços críticos do Windows
+    lines.append("Serviços críticos:")
+    if critical_services:
+        for svc in critical_services:
+            chave = svc.get('Nome', '') or ''
+            status = padrao(svc.get('Status', ''))
+            nome_amigavel, descricao = _CRITICAL_SERVICES_INFO.get(chave, (chave, ''))
+            emoji = '🟢' if status == 'Running' else ('🔴' if status == 'Stopped' else '🟡')
+            lines.append(f"  {chave} ({nome_amigavel}): {descricao}")
+            lines.append(f"    Estado: {emoji} {status}")
+    else:
+        lines.append("  NÃO OBTIDO")
+    lines.append("")
+
     # Windows Update
     if windows_update_status:
         lines.append("Windows Update:")
@@ -3651,9 +4056,13 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     admin_users = get_admin_users(computer_name)
     if admin_users:
         for idx, user in enumerate(admin_users, start=1):
-            # Como agora get_admin_users retorna apenas strings (nomes)
-            name = padrao(user if isinstance(user, str) else user.get('Name', ''))
-            lines.append(f"Administrador {idx}: {name}")
+            if isinstance(user, str):
+                name, origem = user, ''
+            else:
+                name = padrao(user.get('Name', ''))
+                origem = user.get('Origem', '')
+            sufixo = f" ({origem})" if origem else ""
+            lines.append(f"Administrador {idx}: {name}{sufixo}")
     else:
         lines.append("Usuários Administradores: NÃO OBTIDO")
     barra_progresso(22)
@@ -3667,7 +4076,9 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
             name = padrao(software.get('Name', ''))
             version = padrao(software.get('Version', ''))
             publisher = padrao(software.get('Publisher', ''))
-            lines.append(f"{idx}. {name} | Versão: {version} | Editor: {publisher}")
+            escopo = software.get('Escopo', '')
+            sufixo = f" | Escopo: {escopo}" if escopo else ""
+            lines.append(f"{idx}. {name} | Versão: {version} | Editor: {publisher}{sufixo}")
     else:
         lines.append("Nenhum software detectado")
     barra_progresso(23)
