@@ -14,6 +14,7 @@ from ._impl import (
 	clear_default_credential,
 	safe_filename,
 	get_machine_name,
+	enable_winrm_remote,
 )
 
 # Configurações públicas que podem ser sobrescritas pelo usuário do pacote
@@ -30,4 +31,5 @@ __all__ = [
 	'clear_default_credential',
 	'safe_filename',
 	'get_machine_name',
+	'enable_winrm_remote',
 ]

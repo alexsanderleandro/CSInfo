@@ -10,6 +10,10 @@ import json
 import re
 import tempfile
 import os
+import threading
+import queue
+import base64
+import atexit
 
 def get_debug_session_log():
     """Retorna o path do arquivo de sessão de debug atual, se existir.
@@ -156,7 +160,10 @@ def get_windows_update_status(computer_name=None):
         else { "$count atualizações pendentes" }
     } catch { "NÃO OBTIDO" }
     '''
-    out = run_powershell(ps, computer_name=computer_name, timeout=60, retries=3)
+    # É a consulta mais lenta da coleta (medido: ~40s de ~85s totais) porque força uma busca
+    # do agente do Windows Update. Roda fora da sessão persistente para poder ser executada
+    # em paralelo com o restante da coleta (ver main()).
+    out = run_powershell(ps, computer_name=computer_name, timeout=90, retries=1, usar_sessao=False)
     return out.strip() if out else "NÃO OBTIDO"
 
 def get_running_processes(computer_name=None):
@@ -302,8 +309,134 @@ def criar_indice_pdf(itens, styles=None, indice_style_name='IndiceStyle'):
         return [Paragraph(i, sheet['Normal']) for i in itens]
 
 
-def run_powershell(cmd, computer_name=None, timeout=20, retries=2, initial_backoff=0.3, credential=None):
+class _PowerShellSession:
+    """Sessão PowerShell persistente, reutilizada por todas as chamadas da coleta.
+
+    Antes, cada função get_* criava um processo powershell.exe novo — ~30 processos por
+    coleta. Isso custava caro (o startup do PowerShell domina o tempo de cada consulta) e,
+    além disso, disparar dezenas de `powershell.exe -ExecutionPolicy Bypass` em sequência
+    é um padrão que a análise comportamental de antivírus sinaliza (foi o que gerou os
+    bloqueios PDM:Exploit.Win32.Generic do Inspetor do Sistema do Kaspersky).
+
+    Protocolo: o processo é iniciado com `-Command -` (lê de stdin). Cada requisição é
+    enviada como UMA linha, com o script real em Base64 e executado via
+    [scriptblock]::Create — isso evita qualquer problema de parsing de scripts multi-linha
+    pelo stdin. O fim de cada resposta é marcado por um sentinela.
+
+    Efeito colateral positivo: em execução remota com credencial, a senha passa a trafegar
+    por stdin em vez de ficar visível na linha de comando do processo.
+    """
+
+    _SENTINELA = "<<<CSINFO_FIM_9f3a27>>>"
+
+    def __init__(self):
+        self._proc = None
+        self._fila = None
+        self._lock = threading.Lock()
+
+    def _iniciar(self):
+        creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+        self._proc = subprocess.Popen(
+            ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '-'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            creationflags=creationflags, bufsize=0,
+        )
+        self._fila = queue.Queue()
+        t = threading.Thread(target=self._leitor, args=(self._proc, self._fila), daemon=True)
+        t.start()
+        # Configurar o encoding uma única vez por sessão (em vez de a cada chamada)
+        self._executar(
+            "chcp 65001 > $null; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+            "$OutputEncoding=[Text.Encoding]::UTF8",
+            timeout=30,
+        )
+
+    @staticmethod
+    def _leitor(proc, fila):
+        try:
+            for bruto in iter(proc.stdout.readline, b''):
+                fila.put(bruto.decode('utf-8', errors='replace').rstrip('\r\n'))
+        except Exception:
+            pass
+        fila.put(None)  # sinaliza que o processo morreu
+
+    def _executar(self, script, timeout):
+        b64 = base64.b64encode(script.encode('utf-8')).decode('ascii')
+        linha = (
+            "try { & ([scriptblock]::Create("
+            "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s')))) } "
+            "catch { } ; Write-Output '%s'\n" % (b64, self._SENTINELA)
+        )
+        self._proc.stdin.write(linha.encode('utf-8'))
+        self._proc.stdin.flush()
+
+        saida = []
+        limite = time.time() + timeout
+        while True:
+            restante = limite - time.time()
+            if restante <= 0:
+                raise TimeoutError('timeout na sessão PowerShell')
+            try:
+                ln = self._fila.get(timeout=restante)
+            except queue.Empty:
+                raise TimeoutError('timeout na sessão PowerShell')
+            if ln is None:
+                raise RuntimeError('sessão PowerShell encerrou')
+            if ln == self._SENTINELA:
+                break
+            saida.append(ln)
+        return "\n".join(saida).strip()
+
+    def executar(self, script, timeout=20):
+        """Roda o script na sessão. Em erro/timeout encerra a sessão (que fica em estado
+        indefinido, com output pendente) e propaga, para o chamador cair no modo antigo."""
+        with self._lock:
+            try:
+                if self._proc is None or self._proc.poll() is not None:
+                    self._iniciar()
+                return self._executar(script, timeout)
+            except Exception:
+                self.encerrar()
+                raise
+
+    def encerrar(self):
+        proc, self._proc, self._fila = self._proc, None, None
+        if proc is None:
+            return
+        try:
+            proc.stdin.write(b'exit\n')
+            proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+_PS_SESSAO = _PowerShellSession()
+
+
+def encerrar_sessao_powershell():
+    """Encerra a sessão PowerShell persistente (chamado ao fim da coleta e no encerramento)."""
+    try:
+        _PS_SESSAO.encerrar()
+    except Exception:
+        pass
+
+
+atexit.register(encerrar_sessao_powershell)
+
+
+def run_powershell(cmd, computer_name=None, timeout=20, retries=2, initial_backoff=0.3, credential=None, usar_sessao=True):
     """Execute um comando PowerShell com retries/backoff e timeout configurável.
+
+    usar_sessao=False força um processo próprio, fora da sessão persistente compartilhada.
+    Necessário para consultas longas executadas em paralelo com o resto da coleta (a sessão
+    é serializada por um lock; uma consulta de 40s dentro dela bloquearia todas as outras).
 
     - timeout: segundos por tentativa (pode ser sobrescrito pela variável de ambiente CSINFO_PS_TIMEOUT)
     - retries: número de tentativas totais (inclui a primeira)
@@ -493,18 +626,30 @@ def run_powershell(cmd, computer_name=None, timeout=20, retries=2, initial_backo
             )
             full = ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd_with_encoding]
 
-            if os.name == 'nt':
-                creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
-                raw = subprocess.check_output(full, stderr=subprocess.STDOUT, text=False, timeout=timeout, creationflags=creationflags)
-            else:
-                raw = subprocess.check_output(full, stderr=subprocess.STDOUT, text=False, timeout=timeout)
-            try:
-                out = raw.decode('utf-8', errors='replace')
-            except Exception:
+            # Caminho preferencial: reaproveitar a sessão PowerShell persistente (1 processo
+            # para a coleta inteira, em vez de ~30). O encoding já é configurado uma vez na
+            # abertura da sessão, então aqui basta o comando em si. Qualquer falha da sessão
+            # cai no modo antigo (um processo por chamada), preservando o comportamento.
+            out = None
+            if usar_sessao and os.name == 'nt' and os.environ.get('CSINFO_SEM_SESSAO_PS') != '1':
                 try:
-                    out = str(raw)
+                    out = _PS_SESSAO.executar(sel_cmd, timeout=timeout)
                 except Exception:
-                    out = ''
+                    out = None
+
+            if out is None:
+                if os.name == 'nt':
+                    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+                    raw = subprocess.check_output(full, stderr=subprocess.STDOUT, text=False, timeout=timeout, creationflags=creationflags)
+                else:
+                    raw = subprocess.check_output(full, stderr=subprocess.STDOUT, text=False, timeout=timeout)
+                try:
+                    out = raw.decode('utf-8', errors='replace')
+                except Exception:
+                    try:
+                        out = str(raw)
+                    except Exception:
+                        out = ''
             duration = time.time() - ts
             # debug
             if debug_enabled:
@@ -1057,6 +1202,11 @@ def get_monitor_infos(computer_name=None):
                 return [{"Fabricante":"","Modelo":"","Serial":"NÃO OBTIDO"}]
 
 def get_devices_by_class(devclass, computer_name=None):
+    # Nota de desempenho: a versão anterior chamava Get-PnpDeviceProperty três vezes POR
+    # dispositivo (SerialNumber/Manufacturer/Model). Medido nesta base: 12,8s para teclados
+    # e 10,2s para mouses — ~23s de uma coleta de ~85s. O Get-PnpDevice sozinho traz a mesma
+    # lista em 1,4s, com Name/InstanceId/Manufacturer, e o DEVPKEY_Device_SerialNumber vinha
+    # vazio (o código já caía no InstanceId, que é o identificador realmente útil aqui).
     ps = r"""
     $out = @()
     try {{
@@ -1065,19 +1215,8 @@ def get_devices_by_class(devclass, computer_name=None):
             $id = $d.InstanceId
             $name = $d.FriendlyName
             if (-not $name) {{ $name = $d.Name }}
-            $serial = ""
-            $manuf = ""
-            $model = ""
-            try {{
-                $prop = Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_SerialNumber' -ErrorAction SilentlyContinue
-                if ($prop) {{ $serial = $prop.Data }}
-                $manufprop = Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_Manufacturer' -ErrorAction SilentlyContinue
-                if ($manufprop) {{ $manuf = $manufprop.Data }}
-                $modelprop = Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_Model' -ErrorAction SilentlyContinue
-                if ($modelprop) {{ $model = $modelprop.Data }}
-            }} catch {{}}
-            if (-not $serial) {{ $serial = $id }}
-            $out += [PSCustomObject]@{{ Name = $name; Serial = $serial; Fabricante = $manuf; Modelo = $model }}
+            $manuf = $d.Manufacturer
+            $out += [PSCustomObject]@{{ Name = $name; Serial = $id; Fabricante = $manuf; Modelo = "" }}
         }}
     }} catch {{}}
     $out | ConvertTo-Json -Compress
@@ -1233,6 +1372,22 @@ def get_network_adapters_info(computer_name=None):
     } catch {}
     
     $networkAdapters | ConvertTo-Json -Compress
+    """
+    out = run_powershell(ps, computer_name)
+    try:
+        parsed = json.loads(out) if out else []
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        return parsed if parsed else []
+    except Exception:
+        return []
+
+def get_wifi_direct_adapter(computer_name=None):
+    ps = r"""
+    Get-NetAdapter -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -like "*Wi-Fi Direct*" -or $_.InterfaceDescription -like "*Wi-Fi Direct*" } |
+      Select-Object Name, MacAddress, Status |
+      ConvertTo-Json -Compress
     """
     out = run_powershell(ps, computer_name)
     try:
@@ -3564,6 +3719,88 @@ def check_remote_machine(computer_name):
     except Exception:
         return False
 
+def _mask_secret_generico(texto):
+    """Mascara senha em texto claro (padrão ConvertTo-SecureString '...') antes de logar."""
+    try:
+        return re.sub(r"(ConvertTo-SecureString ')[^']*(')", r"\1***\2", str(texto))
+    except Exception:
+        return texto
+
+def enable_winrm_remote(computer_name, credential=None, timeout=30):
+    """Tenta habilitar o WinRM remotamente via DCOM/WMI (Win32_Process.Create).
+
+    Usado quando check_remote_machine() indica que o host responde (ping/porta 445), mas
+    a coleta via WinRM (Invoke-Command) falha porque o serviço está desabilitado no alvo.
+    Como o WinRM está justamente indisponível, não dá para usar Invoke-Command para
+    remediar isso — o comando roda via DCOM (New-CimSession -Protocol Dcom), que depende
+    apenas de RPC (porta 135), normalmente liberado em rede corporativa.
+
+    Exige credencial de administrador (de preferência admin de domínio) no alvo; não há
+    fallback anônimo. Retorna um dict {'sucesso': bool, 'mensagem': str}.
+
+    Ação disparada apenas manualmente pela GUI (botão com confirmação) — nunca automática
+    durante uma coleta normal, pois abre um serviço e uma regra de firewall no host alvo.
+    """
+    if not computer_name or not re.match(r'^[A-Za-z0-9][A-Za-z0-9\-\.:]{0,254}$', str(computer_name)):
+        return {'sucesso': False, 'mensagem': 'Nome de máquina inválido.'}
+
+    if credential is None:
+        credential = globals().get('_CSINFO_DEFAULT_CREDENTIAL')
+    if not credential or not isinstance(credential, (list, tuple)) or len(credential) != 2:
+        return {'sucesso': False, 'mensagem': 'É necessária uma credencial de administrador (usuário/senha) para habilitar o WinRM remotamente.'}
+
+    user, pwd = credential
+    user_esc = str(user).replace("'", "''")
+    pwd_esc = str(pwd).replace("'", "''")
+
+    ps = (
+        "chcp 65001 > $null; "
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        f"$sec = ConvertTo-SecureString '{pwd_esc}' -AsPlainText -Force; "
+        f"$cred = New-Object System.Management.Automation.PSCredential('{user_esc}',$sec); "
+        "$opt = New-CimSessionOption -Protocol Dcom; "
+        f"$session = New-CimSession -ComputerName {computer_name} -SessionOption $opt -Credential $cred -ErrorAction Stop; "
+        "$res = Invoke-CimMethod -CimSession $session -ClassName Win32_Process -MethodName Create -Arguments @{ "
+        "CommandLine = 'powershell.exe -Command Enable-PSRemoting -Force -SkipNetworkProfileCheck' "
+        "} -ErrorAction Stop; "
+        "Remove-CimSession $session; "
+        "Write-Output ('ReturnValue=' + $res.ReturnValue)"
+    )
+
+    full = ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps]
+    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000) if os.name == 'nt' else 0
+    try:
+        raw = subprocess.check_output(full, stderr=subprocess.STDOUT, text=False, timeout=timeout, creationflags=creationflags)
+        out = raw.decode('utf-8', errors='replace').strip()
+    except subprocess.CalledProcessError as cpe:
+        out_err = ''
+        try:
+            out_err = cpe.output.decode('utf-8', errors='replace') if isinstance(cpe.output, bytes) else str(cpe.output)
+        except Exception:
+            pass
+        return {'sucesso': False, 'mensagem': f'Falha ao executar o comando remoto (DCOM): {_mask_secret_generico(out_err) or cpe}'}
+    except subprocess.TimeoutExpired:
+        return {'sucesso': False, 'mensagem': 'Tempo esgotado ao tentar conectar via DCOM. Verifique se a porta 135 (RPC) está acessível.'}
+    except Exception as exc:
+        return {'sucesso': False, 'mensagem': f'Erro inesperado: {exc}'}
+
+    if 'ReturnValue=0' not in out:
+        return {'sucesso': False, 'mensagem': f'O comando remoto retornou um código de erro: {_mask_secret_generico(out)}'}
+
+    # Dar um tempo para o serviço subir e confirmar via Test-WSMan (local, sem credencial)
+    time.sleep(4)
+    try:
+        confirma = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+             f'try {{ if (Test-WSMan -ComputerName {computer_name} -ErrorAction Stop) {{ "OK" }} }} catch {{ "FALHA" }}'],
+            capture_output=True, text=True, timeout=15, creationflags=creationflags,
+        )
+        if 'OK' in (confirma.stdout or ''):
+            return {'sucesso': True, 'mensagem': f'WinRM habilitado com sucesso em {computer_name}.'}
+        return {'sucesso': False, 'mensagem': f'Comando disparado em {computer_name}, mas Test-WSMan ainda não confirma o serviço ativo. Pode levar alguns segundos a mais — tente testar novamente.'}
+    except Exception:
+        return {'sucesso': False, 'mensagem': f'Comando disparado em {computer_name}, mas não foi possível confirmar via Test-WSMan.'}
+
 def is_remote_admin(computer_name=None):
     if not computer_name or computer_name.lower() in ("localhost", os.environ.get("COMPUTERNAME", "").lower()):
         return True
@@ -3588,9 +3825,23 @@ def is_remote_admin(computer_name=None):
 
 def main(export_type=None, barra_callback=None, computer_name=None, include_debug_on_export=False, machine_alias=None):
     # --- COLETA DE INFORMAÇÕES AVANÇADAS ---
+    # O status do Windows Update é de longe a consulta mais demorada (~40s de ~85s), é
+    # independente das demais e só é usado no final do relatório. Disparamos em uma thread
+    # aqui e colhemos o resultado só na hora de escrever a seção de segurança, de modo que
+    # esses 40s corram em paralelo com o resto da coleta em vez de somar.
+    _wu = {'valor': None}
+
+    def _coletar_windows_update():
+        try:
+            _wu['valor'] = get_windows_update_status(computer_name)
+        except Exception:
+            _wu['valor'] = "NÃO OBTIDO"
+
+    _wu_thread = threading.Thread(target=_coletar_windows_update, daemon=True)
+    _wu_thread.start()
+
     network_details = get_network_details(computer_name)
     firewall_status = get_firewall_status(computer_name)
-    windows_update_status = get_windows_update_status(computer_name)
     critical_services = get_critical_services(computer_name)
     bitlocker_status = get_bitlocker_status(computer_name)
     firewall_controller = get_firewall_controller(computer_name)
@@ -3994,6 +4245,14 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     else:
         lines.append("Informações de rede: NÃO OBTIDO")
 
+    wifi_direct_adapters = get_wifi_direct_adapter(computer_name)
+    if wifi_direct_adapters:
+        for idx, wd in enumerate(wifi_direct_adapters, start=1):
+            wd_name = padrao(wd.get('Name', ''))
+            wd_mac = padrao(wd.get('MacAddress', ''))
+            wd_status = padrao(wd.get('Status', ''))
+            lines.append(f"Wi-Fi Direct {idx}: {wd_name} | MAC: {wd_mac} | Status: {wd_status}")
+
     lines.append("")
     lines.append("SEGURANÇA DO SISTEMA")
     # Firewall
@@ -4039,7 +4298,13 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
         lines.append("  NÃO OBTIDO")
     lines.append("")
 
-    # Windows Update
+    # Windows Update — aguardar aqui a thread disparada no início da coleta. Na prática ela
+    # já terminou (rodou em paralelo com todo o resto), então a espera costuma ser ~zero.
+    try:
+        _wu_thread.join(timeout=95)
+    except Exception:
+        pass
+    windows_update_status = _wu['valor']
     if windows_update_status:
         lines.append("Windows Update:")
         lines.append(f"  {windows_update_status}")
@@ -4141,5 +4406,10 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
                         pass
         except Exception:
             pass
+
+    # Encerrar a sessão PowerShell: ela existe só durante a coleta. Assim não fica um
+    # powershell.exe ocioso vivo enquanto a GUI está aberta (a próxima coleta reabre a
+    # sessão, custo de ~1s uma única vez).
+    encerrar_sessao_powershell()
 
     return resultado

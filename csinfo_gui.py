@@ -216,7 +216,7 @@ except Exception:
         if impl:
             import types
             _shim = types.SimpleNamespace()
-            for _name in ('main', 'write_report', 'write_pdf_report', 'set_default_credential', 'clear_default_credential', 'safe_filename', 'get_machine_name'):
+            for _name in ('main', 'write_report', 'write_pdf_report', 'set_default_credential', 'clear_default_credential', 'safe_filename', 'get_machine_name', 'enable_winrm_remote'):
                 if hasattr(impl, _name):
                     setattr(_shim, _name, getattr(impl, _name))
             # version and app metadata
@@ -404,7 +404,7 @@ class CSInfoGUI(tk.Tk):
         # título e icon
         # manter título na barra do sistema (visível em Alt+Tab e na caption)
         # o rótulo interno (`self.title_lbl`) continua sendo exibido e centralizado
-        self.title('CSInfo |  Inventário e controle de computadores')
+        self.title(f'CSInfo |  Inventário e controle de computadores | v{__version__}' if __version__ else 'CSInfo |  Inventário e controle de computadores')
         try:
             # Usuário requisitou que o ícone mostrado na barra superior (caption)
             # seja o PNG em assets/ico.png. Em builds "frozen" (PyInstaller)
@@ -630,6 +630,8 @@ class CSInfoGUI(tk.Tk):
             self.tree_menu = tk.Menu(self, tearoff=0)
             self.tree_menu.add_command(label='Reiniciar', command=lambda: self._on_context_restart())
             self.tree_menu.add_command(label='Desligar', command=lambda: self._on_context_shutdown())
+            self.tree_menu.add_separator()
+            self.tree_menu.add_command(label='Habilitar WinRM remotamente', command=lambda: self._on_context_enable_winrm())
             # bind right click
             self.tree.bind('<Button-3>', self._on_tree_right_click)
         except Exception:
@@ -1270,28 +1272,44 @@ class CSInfoGUI(tk.Tk):
         try:
             machines = list(self.machine_list)
             total = len(machines)
-            for idx, m in enumerate(machines):
+
+            # Pings são independentes e cada um espera até 1s (timeout do ping). Em série,
+            # com muitas máquinas cadastradas, o refresh (F5) e a carga inicial de status
+            # levavam ~1s por máquina; em paralelo o custo cai para ~o ping mais lento.
+            done = 0
+            lock = threading.Lock()
+
+            def _ping_one(m):
+                nonlocal done
                 name = (m.get('name') or '').strip()
                 try:
                     on = self._ping_host(name)
                     m['online'] = on
-                    status_text = 'ONLINE' if on else 'OFFLINE'
-                    # enqueue an update for the UI
-                    self.queue.put(('machine_status', name, status_text))
-                    # if we're in a loading phase, report progress
-                    try:
-                        if getattr(self, '_loading_machines', False):
-                            self.queue.put(('machine_load_progress', idx + 1, total))
-                    except Exception:
-                        pass
-                except Exception as ie:
+                    self.queue.put(('machine_status', name, 'ONLINE' if on else 'OFFLINE'))
+                except Exception:
                     # errors are silently ignored for individual hosts
+                    pass
+                finally:
+                    with lock:
+                        done += 1
+                        atual = done
                     try:
                         if getattr(self, '_loading_machines', False):
-                            self.queue.put(('machine_load_progress', idx + 1, total))
+                            self.queue.put(('machine_load_progress', atual, total))
                     except Exception:
                         pass
-                    pass
+
+            if machines:
+                try:
+                    from concurrent.futures import ThreadPoolExecutor
+                    # Concorrência limitada de propósito (ver comentário em show_splash_and_load):
+                    # evita a rajada de processos que dispara heurística de antivírus.
+                    with ThreadPoolExecutor(max_workers=min(6, max(2, total))) as ex:
+                        list(ex.map(_ping_one, machines))
+                except Exception:
+                    # fallback: sequencial (comportamento anterior)
+                    for m in machines:
+                        _ping_one(m)
             # persist results
             self.save_machine_list()
             # sinalizar conclusão ao loop principal para limpar indicador
@@ -1593,7 +1611,7 @@ class CSInfoGUI(tk.Tk):
                             if impl:
                                 import types
                                 _shim = types.SimpleNamespace()
-                                for _name in ('main', 'write_report', 'write_pdf_report', 'set_default_credential', 'clear_default_credential', 'safe_filename', 'get_machine_name'):
+                                for _name in ('main', 'write_report', 'write_pdf_report', 'set_default_credential', 'clear_default_credential', 'safe_filename', 'get_machine_name', 'enable_winrm_remote'):
                                     if hasattr(impl, _name):
                                         setattr(_shim, _name, getattr(impl, _name))
                                 try:
@@ -2301,6 +2319,10 @@ class CSInfoGUI(tk.Tk):
                 self.tree_menu.entryconfigure('Desligar', state='disabled')
             except Exception:
                 pass
+            try:
+                self.tree_menu.entryconfigure('Habilitar WinRM remotamente', state='disabled')
+            except Exception:
+                pass
 
             # se não estiver ONLINE, mantém ambos desabilitados
             if status != 'ONLINE':
@@ -2344,6 +2366,10 @@ class CSInfoGUI(tk.Tk):
                                     pass
                                 try:
                                     self.tree_menu.entryconfigure('Desligar', state=state)
+                                except Exception:
+                                    pass
+                                try:
+                                    self.tree_menu.entryconfigure('Habilitar WinRM remotamente', state=state)
                                 except Exception:
                                     pass
                                 # log detalhado do resultado para depuração
@@ -2496,6 +2522,70 @@ class CSInfoGUI(tk.Tk):
         except Exception:
             pass
 
+    def _on_context_enable_winrm(self):
+        # habilita o WinRM remotamente via DCOM na máquina selecionada (ação manual, com confirmação)
+        try:
+            sel = self.tree.selection()
+            if not sel:
+                return
+            vals = self.tree.item(sel[0], 'values')
+            if not vals:
+                return
+            name = (vals[0] or '').strip()
+            if not name:
+                return
+            try:
+                user = (self.ent_user.get() or '').strip()
+                passwd = (self.ent_pass.get() or '')
+            except Exception:
+                user = ''
+                passwd = ''
+            if not user or not passwd:
+                messagebox.showwarning('Habilitar WinRM', 'Informe usuário e senha de administrador de domínio antes de usar esta ação.')
+                return
+            if csinfo is None or not hasattr(csinfo, 'enable_winrm_remote'):
+                messagebox.showerror('Habilitar WinRM', 'Função indisponível nesta build.')
+                return
+            if not messagebox.askyesno(
+                'Habilitar WinRM',
+                f'Isso vai rodar remotamente, via DCOM, o comando "Enable-PSRemoting -Force" em "{name}", '
+                'usando a credencial de administrador informada. Isso abre um serviço e uma regra de firewall '
+                'naquela máquina.\n\nDeseja continuar?',
+            ):
+                return
+
+            def _runner_enable_winrm():
+                try:
+                    try:
+                        self._append_output(f'Tentando habilitar WinRM em {name} via DCOM...')
+                    except Exception:
+                        pass
+                    try:
+                        resultado = csinfo.enable_winrm_remote(name, credential=(user, passwd))
+                    except Exception as e:
+                        resultado = {'sucesso': False, 'mensagem': f'Erro inesperado: {e}'}
+                    ok = bool(resultado.get('sucesso'))
+                    msg = resultado.get('mensagem', '')
+                    try:
+                        self._append_output(msg)
+                    except Exception:
+                        pass
+                    try:
+                        if ok:
+                            messagebox.showinfo('Habilitar WinRM', msg)
+                        else:
+                            messagebox.showwarning('Habilitar WinRM', msg)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            try:
+                threading.Thread(target=_runner_enable_winrm, daemon=True).start()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def _background_load_backend(self):
         """Tenta carregar csinfo._impl em background e notifica a UI via queue.
         Escreve logs em arquivo de debug usando _debug_log para análise de tempo.
@@ -2569,7 +2659,7 @@ class CSInfoGUI(tk.Tk):
             if impl:
                 import types
                 _shim = types.SimpleNamespace()
-                for _name in ('main', 'write_report', 'write_pdf_report', 'set_default_credential', 'clear_default_credential', 'safe_filename', 'get_machine_name'):
+                for _name in ('main', 'write_report', 'write_pdf_report', 'set_default_credential', 'clear_default_credential', 'safe_filename', 'get_machine_name', 'enable_winrm_remote'):
                     if hasattr(impl, _name):
                         setattr(_shim, _name, getattr(impl, _name))
                 try:
@@ -2663,22 +2753,66 @@ def main():
         except Exception:
             pass
 
+        # Fechar o splash nativo do PyInstaller (mostrado durante a extração do onefile)
+        # agora que já existe uma janela nossa na tela, para não ficarem as duas visíveis.
+        try:
+            root.update()
+        except Exception:
+            pass
+        try:
+            import pyi_splash  # só existe quando rodando pelo executável empacotado
+            pyi_splash.close()
+        except Exception:
+            pass
+
         total = max(1, len(machines))
 
         def _worker():
-            for idx, m in enumerate(machines):
-                name = (m.get('name') or '').strip()
-                ok = _ping_host_local(name)
+            # Os pings são independentes e dominados por espera de rede (até 1s cada, por
+            # causa do -w 1000). Em série, com 14 máquinas cadastradas, isso custava ~15s
+            # antes de a janela principal abrir. Em paralelo o custo cai para ~o tempo do
+            # ping mais lento.
+            done = 0
+
+            def _mark_done():
+                nonlocal done
+                done += 1
                 try:
-                    m['online'] = bool(ok)
+                    root.after(0, lambda d=done: pb.configure(value=int((d / total) * 100)))
+                    root.after(0, lambda d=done: st.configure(text=f"{d}/{total}"))
                 except Exception:
                     pass
-                # atualizar UI via after
-                try:
-                    root.after(0, lambda i=idx: pb.configure(value=int(((i + 1) / total) * 100)))
-                    root.after(0, lambda i=idx: st.configure(text=f"{i+1}/{total}"))
-                except Exception:
-                    pass
+
+            try:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                # Limite proposital de concorrência: disparar dezenas de ping.exe no mesmo
+                # instante é um padrão que a análise comportamental de antivírus (ex.: o
+                # Inspetor do Sistema do Kaspersky) sinaliza como varredura de rede. Com 6
+                # workers ainda ficamos muito mais rápidos que em série, sem a rajada.
+                max_workers = min(6, max(2, len(machines)))
+                with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                    futures = {
+                        ex.submit(_ping_host_local, (m.get('name') or '').strip()): m
+                        for m in machines
+                    }
+                    for fut in as_completed(futures):
+                        m = futures[fut]
+                        try:
+                            m['online'] = bool(fut.result())
+                        except Exception:
+                            try:
+                                m['online'] = False
+                            except Exception:
+                                pass
+                        _mark_done()
+            except Exception:
+                # fallback: comportamento anterior (sequencial)
+                for m in machines:
+                    try:
+                        m['online'] = bool(_ping_host_local((m.get('name') or '').strip()))
+                    except Exception:
+                        pass
+                    _mark_done()
             # persistir resultados (opcional)
             try:
                 base = os.path.dirname(path)

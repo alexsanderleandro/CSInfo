@@ -45,9 +45,17 @@ if (-not (Test-Path $pyinstaller)) {
 }
 
 if ($Clean) {
-    Write-Host "Limpando build\ e dist\..." -ForegroundColor Yellow
-    Remove-Item -Recurse -Force (Join-Path $root 'build') -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force (Join-Path $root 'dist') -ErrorAction SilentlyContinue
+    # ATENÇÃO: limpar apenas as saídas DESTE build. A pasta dist\ também guarda arquivos que
+    # não são artefatos de compilação — machines_history.json (lista de máquinas do usuário),
+    # a pasta Relatorio\ com relatórios gerados e executáveis de backup. Apagar dist\ inteira
+    # destruiria esses dados.
+    Write-Host "Limpando saidas de build (build\csinfo e dist\csinfo)..." -ForegroundColor Yellow
+    Remove-Item -Recurse -Force (Join-Path $root 'build\csinfo') -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force (Join-Path $root 'dist\csinfo') -ErrorAction SilentlyContinue
+    if ($Launcher) {
+        Remove-Item -Recurse -Force (Join-Path $root 'build\csinfo_launcher') -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force (Join-Path $root 'dist\csinfo_launcher') -ErrorAction SilentlyContinue
+    }
 }
 
 function Invoke-Build {
@@ -69,13 +77,16 @@ if ($Launcher) {
 }
 
 Write-Host ""
-$exePath = Join-Path $root 'dist\csinfo.exe'
+# Build em modo onedir: o executável fica dentro de dist\csinfo\ junto das dependências.
+$exePath = Join-Path $root 'dist\csinfo\csinfo.exe'
 if (Test-Path $exePath) {
     $info = Get-Item $exePath
+    $pastaMB = (Get-ChildItem (Join-Path $root 'dist\csinfo') -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1MB
     Write-Host "Build concluído: $exePath" -ForegroundColor Green
-    Write-Host ("Tamanho: {0:N1} MB | Modificado: {1}" -f ($info.Length / 1MB), $info.LastWriteTime)
+    Write-Host ("Pasta dist\csinfo: {0:N1} MB | Modificado: {1}" -f $pastaMB, $info.LastWriteTime)
+    Write-Host "Distribua a pasta dist\csinfo inteira (pode ser zipada)." -ForegroundColor DarkGray
 } else {
-    Write-Warning "csinfo.exe não encontrado em dist\ após o build."
+    Write-Warning "csinfo.exe não encontrado em dist\csinfo\ após o build."
 }
 
 if ($Launcher) {
