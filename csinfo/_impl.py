@@ -61,15 +61,37 @@ def get_network_details(computer_name=None):
     $adapters = Get-WmiObject Win32_NetworkAdapterConfiguration | Where-Object { $_.IPEnabled -eq $true }
     $out = @()
     foreach ($a in $adapters) {
-        $ip = ($a.IPAddress -join ", ")
-        $mask = if ($a.IPSubnet) { $a.IPSubnet[0] } else { "" }
+        # IPAddress e IPSubnet são listas paralelas e misturam IPv4 e IPv6. Antes a máscara
+        # do 1º IP era colada no fim da lista inteira ("ipv4, ipv6/255.255.255.0"). Agora
+        # cada IPv4 sai com seu prefixo CIDR e os IPv6 ficam num campo próprio.
+        $v4 = @(); $v6 = @()
+        $ips = @($a.IPAddress); $subs = @($a.IPSubnet)
+        for ($i = 0; $i -lt $ips.Count; $i++) {
+            $addr = $ips[$i]
+            if (-not $addr) { continue }
+            $sub = if ($i -lt $subs.Count) { $subs[$i] } else { "" }
+            if ($addr -match ':') {
+                if ($sub -match '^\d+$') { $v6 += "$addr/$sub" } else { $v6 += $addr }
+            } else {
+                $prefix = ""
+                if ($sub -match '^\d+\.\d+\.\d+\.\d+$') {
+                    $bits = 0
+                    foreach ($oct in $sub.Split('.')) { $bits += ([Convert]::ToString([int]$oct, 2) -replace '0','').Length }
+                    $prefix = "/$bits"
+                }
+                $v4 += "$addr$prefix"
+            }
+        }
+        $ip = ($v4 -join ", ")
+        $ipv6 = ($v6 -join ", ")
+        $mask = ""
         $gw = if ($a.DefaultIPGateway) { $a.DefaultIPGateway -join ", " } else { "" }
         $dns = $a.DNSServerSearchOrder -join ", "
         $mac = $a.MACAddress
         $desc = $a.Description
         $dhcp = if ($a.DHCPEnabled) { "Sim" } else { "Não" }
         $out += [PSCustomObject]@{
-            IP = $ip; Mascara = $mask; Gateway = $gw; DNS = $dns; MAC = $mac; Descricao = $desc; DHCP = $dhcp
+            IP = $ip; IPv6 = $ipv6; Mascara = $mask; Gateway = $gw; DNS = $dns; MAC = $mac; Descricao = $desc; DHCP = $dhcp
         }
     }
     $out | ConvertTo-Json -Compress
@@ -122,9 +144,30 @@ def get_firewall_status(computer_name=None):
 
 def get_bitlocker_status(computer_name=None):
     ps = r'''
+    # Get-BitLockerVolume (e o WMI Win32_EncryptableVolume) exigem administrador: sem
+    # elevação dão "Acesso negado". Antes o erro era engolido (SilentlyContinue) e o relatório
+    # mostrava "NÃO OBTIDO". Agora, se falhar, lemos a propriedade de Shell
+    # System.Volume.BitLockerProtection, que não exige elevação (só traz o estado).
+    $out = @()
+    $vols = $null
+    try { $vols = Get-BitLockerVolume -ErrorAction Stop } catch { $vols = $null }
+    if (-not $vols) {
+        try {
+            $map = @{ 0 = 'Não suportado'; 1 = 'Ativado'; 2 = 'Desativado'; 3 = 'Criptografando';
+                      4 = 'Descriptografando'; 5 = 'Suspenso'; 6 = 'Ativado (bloqueado)';
+                      7 = 'Ativado'; 8 = 'Aguardando ativação' }
+            $sh = New-Object -ComObject Shell.Application
+            $discos = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" -ErrorAction SilentlyContinue
+            foreach ($d in $discos) {
+                $val = $null
+                try { $val = $sh.NameSpace($d.DeviceID + '\').Self.ExtendedProperty('System.Volume.BitLockerProtection') } catch {}
+                $txt = if ($null -eq $val) { 'Não suportado' } elseif ($map.ContainsKey([int]$val)) { $map[[int]$val] } else { "Código $val" }
+                $out += [PSCustomObject]@{ Unidade = $d.DeviceID; Protegido = $txt; Status = ''; Percentual = $null; Fonte = 'Shell' }
+            }
+        } catch {}
+        if ($out.Count -gt 0) { $out | ConvertTo-Json -Compress } else { "NÃO OBTIDO" }
+    } else {
     try {
-        $vols = Get-BitLockerVolume -ErrorAction SilentlyContinue
-        $out = @()
         foreach ($v in $vols) {
             # Nota: "VolumeLetter" não existe no objeto retornado por Get-BitLockerVolume —
             # a propriedade correta é MountPoint. ProtectionStatus/LockStatus são enums;
@@ -139,6 +182,7 @@ def get_bitlocker_status(computer_name=None):
         }
         $out | ConvertTo-Json -Compress
     } catch { "NÃO OBTIDO" }
+    }
     '''
     out = run_powershell(ps, computer_name=computer_name)
     try:
@@ -157,6 +201,7 @@ def get_windows_update_status(computer_name=None):
         $result = $searcher.Search("IsInstalled=0")
         $count = $result.Updates.Count
         if ($count -eq 0) { "Nenhuma atualização pendente" }
+        elseif ($count -eq 1) { "1 atualização pendente" }
         else { "$count atualizações pendentes" }
     } catch { "NÃO OBTIDO" }
     '''
@@ -821,7 +866,15 @@ def get_disk_info(computer_name=None):
                 if ($pd.MediaType -and $pd.MediaType -ne "Unspecified") { $diskType = [string]$pd.MediaType }
                 if ($pd.BusType) { $interface = [string]$pd.BusType }
                 if ($pd.HealthStatus) { $health = [string]$pd.HealthStatus }
+                # Em NVMe o SerialNumber do Win32_DiskDrive é o identificador EUI-64 do
+                # namespace ("0000_0000_..._5055.") e não o serial do fabricante. O serial
+                # real vem em AdapterSerialNumber, com o sufixo do namespace ("   _0001").
+                if ($serial -match '^[0-9A-Fa-f]{4}(_[0-9A-Fa-f]{4}){3,}\.?$' -and $pd.AdapterSerialNumber) {
+                    $adSerial = ([string]$pd.AdapterSerialNumber -replace '\s*_\d+$', '').Trim()
+                    if ($adSerial) { $serial = $adSerial }
+                }
             }
+            $serial = $serial.TrimEnd('.').Trim()
             if (-not $diskType) {
                 # Fallback para sistemas sem o módulo Storage (Windows 7 / Server 2008 R2):
                 # heurística por nome, sabidamente imprecisa para NVMe/SSD sem "SSD" no modelo.
@@ -1184,9 +1237,11 @@ def get_monitor_infos(computer_name=None):
             $mons = Get-WmiObject -Namespace root\wmi -Class WmiMonitorID -ErrorAction SilentlyContinue
             foreach ($m in $mons) {
                 $arr = $m.SerialNumberID
-                $manuf = ($m.ManufacturerName | ForEach-Object {[char]$_}) -join ''
-                $model = ($m.UserFriendlyName | ForEach-Object {[char]$_}) -join ''
-                $serial = ($arr | ForEach-Object {[char]$_}) -join ''
+                # os arrays do EDID vêm preenchidos com zeros: descartá-los, senão o
+                # texto sai com caracteres nulos (\x00) no TXT
+                $manuf = (($m.ManufacturerName | Where-Object { $_ -ne 0 } | ForEach-Object {[char]$_}) -join '').Trim()
+                $model = (($m.UserFriendlyName | Where-Object { $_ -ne 0 } | ForEach-Object {[char]$_}) -join '').Trim()
+                $serial = (($arr | Where-Object { $_ -ne 0 } | ForEach-Object {[char]$_}) -join '').Trim()
                 $s += [PSCustomObject]@{Fabricante=$manuf; Modelo=$model; Serial=$serial}
             }
         } catch {}
@@ -1197,9 +1252,12 @@ def get_monitor_infos(computer_name=None):
                 parsed = json.loads(out) if out else []
                 if isinstance(parsed, dict):
                         parsed = [parsed]
-                return parsed if parsed else [{"Fabricante":"","Modelo":"","Serial":"NÃO OBTIDO"}]
+                # WmiMonitorID vazio é comum em servidores acessados por RDP e em VMs:
+                # devolver lista vazia para o relatório explicar isso em vez de
+                # imprimir "NÃO OBTIDO" em três campos.
+                return parsed if parsed else []
         except Exception:
-                return [{"Fabricante":"","Modelo":"","Serial":"NÃO OBTIDO"}]
+                return []
 
 def get_devices_by_class(devclass, computer_name=None):
     # Nota de desempenho: a versão anterior chamava Get-PnpDeviceProperty três vezes POR
@@ -1210,9 +1268,14 @@ def get_devices_by_class(devclass, computer_name=None):
     ps = r"""
     $out = @()
     try {{
-        $devs = Get-PnpDevice -Class {cls} -ErrorAction SilentlyContinue
+        # -PresentOnly: sem ele vinham também os dispositivos "fantasmas" (teclados/mouses
+        # que já foram conectados um dia), inflando a lista (ex.: 10 teclados num servidor).
+        $devs = Get-PnpDevice -Class {cls} -PresentOnly -ErrorAction SilentlyContinue
+        if (-not $devs) {{ $devs = Get-PnpDevice -Class {cls} -ErrorAction SilentlyContinue | Where-Object {{ $_.Status -eq 'OK' }} }}
         foreach ($d in $devs) {{
             $id = $d.InstanceId
+            # dispositivos virtuais da Área de Trabalho Remota não são hardware da máquina
+            if ($id -like 'TERMINPUT_BUS*' -or $id -like 'ROOT\RDP_*') {{ continue }}
             $name = $d.FriendlyName
             if (-not $name) {{ $name = $d.Name }}
             $manuf = $d.Manufacturer
@@ -1496,7 +1559,10 @@ def get_memory_modules_info(computer_name=None):
             $serialNumber = $module.SerialNumber
             $capacity = $module.Capacity
             $speed = $module.Speed
-            $memoryType = $module.MemoryType
+            # MemoryType costuma vir 0 (desconhecido) em máquinas novas; SMBIOSMemoryType
+            # (Win10+) traz o tipo real — inclusive DDR5 (34), que antes saía como DDR4.
+            $memoryType = $module.SMBIOSMemoryType
+            if (-not $memoryType -or $memoryType -lt 20) { $memoryType = $module.MemoryType }
             $formFactor = $module.FormFactor
             $deviceLocator = $module.DeviceLocator
             $bankLabel = $module.BankLabel
@@ -1514,10 +1580,16 @@ def get_memory_modules_info(computer_name=None):
                 22 { "DDR2 FB-DIMM" }
                 24 { "DDR3" }
                 26 { "DDR4" }
+                27 { "LPDDR" }
+                28 { "LPDDR2" }
+                29 { "LPDDR3" }
+                30 { "LPDDR4" }
                 34 { "DDR5" }
-                default { 
+                35 { "LPDDR5" }
+                default {
                     # Tentar deduzir pelo speed (heurística) se $memoryType for 0, null ou desconhecido
-                    if ($speed -and $speed -ge 2133) { "DDR4" }
+                    if ($speed -and $speed -ge 4800) { "DDR5" }
+                    elseif ($speed -and $speed -ge 2133) { "DDR4" }
                     elseif ($speed -and $speed -ge 1066) { "DDR3" } 
                     elseif ($speed -and $speed -ge 533) { "DDR2" }
                     elseif ($speed -and $speed -ge 200) { "DDR" }
@@ -2724,18 +2796,41 @@ def write_pdf_report(path, lines, computer_name):
 
                 if logo_path:
                     try:
-                        # desenhar a imagem no cabeçalho com largura pequena
-                        img = ImageReader(logo_path)
+                        # Recortar a margem transparente da imagem para que o tamanho
+                        # visível corresponda à caixa reservada (o ico.png tem ~10% de
+                        # borda vazia, o que desalinhava o logo em relação ao título).
+                        img_src = logo_path
+                        try:
+                            from PIL import Image as _PILImage
+                            _pil = _PILImage.open(logo_path)
+                            if _pil.mode in ('RGBA', 'LA', 'P'):
+                                _pil = _pil.convert('RGBA')
+                                _bbox = _pil.getchannel('A').getbbox()
+                                if _bbox:
+                                    _pil = _pil.crop(_bbox)
+                            img_src = ImageReader(_pil)
+                        except Exception:
+                            img_src = logo_path
+                        img = img_src if isinstance(img_src, ImageReader) else ImageReader(img_src)
                         iw, ih = img.getSize()
-                        desired_w = 0.38 * inch
-                        scale = desired_w / float(iw) if iw else 1.0
+                        # Caixa do logo: acompanha a altura do título (11pt) e fica
+                        # inteiramente acima da linha separadora — nunca a ultrapassa.
+                        line_y = y_title - (0.12 * inch)
+                        max_h = 15.0
+                        max_w = 0.38 * inch
+                        if iw and ih:
+                            scale = min(max_w / float(iw), max_h / float(ih))
+                        else:
+                            scale = 1.0
+                        desired_w = float(iw) * scale
                         desired_h = float(ih) * scale
                         x_img = 0.6 * inch
-                        # subir levemente o logo para ficar alinhado com o título
-                        logo_offset_up = 0.08 * inch
-                        y_img = y_title - (desired_h / 2.0) + logo_offset_up
-                        # drawImage aceita caminho ou ImageReader; passar caminho evita problemas
-                        canvas_obj.drawImage(logo_path, x_img, y_img, width=desired_w, height=desired_h, preserveAspectRatio=True, mask='auto')
+                        # centralizar no meio visual do texto (≈ altura de maiúscula / 2)
+                        text_mid = y_title + 4.0
+                        y_img = text_mid - (desired_h / 2.0)
+                        # garantir folga mínima acima da linha separadora
+                        y_img = max(y_img, line_y + 2.5)
+                        canvas_obj.drawImage(img, x_img, y_img, width=desired_w, height=desired_h, preserveAspectRatio=True, mask='auto')
                     except Exception:
                         pass
             except Exception:
@@ -3979,9 +4074,45 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
 
     # Identificação do equipamento (fabricante, modelo, service tag, BIOS) — nunca era coletada
     sysid = get_system_identification(computer_name)
-    fabricante_eq = padrao(sysid.get('Fabricante', ''))
-    modelo_eq = padrao(sysid.get('Modelo', ''))
-    numero_serie_eq = padrao(sysid.get('NumeroSerie', ''))
+    # Máquinas montadas (sem marca) trazem textos-modelo do firmware no lugar dos dados
+    # reais ("System manufacturer", "To be filled by O.E.M." etc.). Nesses casos usar o
+    # fabricante/modelo/serial da placa-mãe, que é o identificador útil do equipamento.
+    _OEM_PLACEHOLDERS = (
+        'system manufacturer', 'system product name', 'system serial number', 'system version',
+        'to be filled by o.e.m.', 'to be filled by oem', 'default string', 'not specified',
+        'not applicable', 'none', 'o.e.m.', 'oem', 'default', 'chassis serial number',
+        'base board serial number', '0', '00000000', '123456789',
+    )
+
+    def _is_placeholder(v):
+        s = str(v or '').strip().lower()
+        return (not s) or s in _OEM_PLACEHOLDERS
+
+    _mb_cache = {}
+
+    def _mb():
+        if not _mb_cache:
+            try:
+                f, m, s = get_motherboard_info(computer_name)
+            except Exception:
+                f, m, s = '', '', ''
+            _mb_cache.update(f=f, m=m, s=s)
+        return _mb_cache
+
+    def _id_val(v, mb_key):
+        if not _is_placeholder(v):
+            return str(v).strip()
+        alt = _mb().get(mb_key, '')
+        if not _is_placeholder(alt) and alt != 'NÃO OBTIDO':
+            return f"{str(alt).strip()} (placa-mãe)"
+        return 'NÃO INFORMADO PELO FABRICANTE' if v else 'NÃO OBTIDO'
+
+    fabricante_eq = _id_val(sysid.get('Fabricante', ''), 'f')
+    modelo_eq = _id_val(sysid.get('Modelo', ''), 'm')
+    serie_raw = sysid.get('NumeroSerie', '')
+    if _is_placeholder(serie_raw) and not _is_placeholder(sysid.get('SerialGabinete', '')):
+        serie_raw = sysid.get('SerialGabinete', '')
+    numero_serie_eq = _id_val(serie_raw, 's')
     add_line(f"Fabricante: {fabricante_eq} | Modelo: {modelo_eq}")
     add_line(f"Número de série (service tag): {numero_serie_eq}")
     bios_versao = sysid.get('BiosVersao', '')
@@ -4050,9 +4181,36 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     
     # Pentes de memória
     memory_modules = get_memory_modules_info(computer_name)
+    # Muitos firmwares devolvem o fabricante do pente como código JEDEC (ex.: "80CE",
+    # "CE00000000000000") em vez do nome. Traduzir os mais comuns.
+    # Chaves nos dois formatos usados pelos firmwares: banco+código ("80CE") e
+    # código+banco ("CE00", início de "CE00000000000000").
+    _JEDEC = {
+        '80CE': 'Samsung', 'CE00': 'Samsung',
+        '80AD': 'SK Hynix', 'AD00': 'SK Hynix',
+        '802C': 'Micron', '2C00': 'Micron',
+        '0198': 'Kingston', '9801': 'Kingston',
+        '859B': 'Crucial', '9B05': 'Crucial',
+        '04CB': 'ADATA', 'CB04': 'ADATA',
+        '029E': 'Corsair', '9E02': 'Corsair',
+        '04CD': 'G.Skill', 'CD04': 'G.Skill',
+        '04EF': 'Team Group', 'EF04': 'Team Group',
+        '830B': 'Nanya', '0B03': 'Nanya',
+    }
+
+    def _mem_manuf(v):
+        s = str(v or '').strip()
+        if not s or s.upper() in ('N/A', 'UNKNOWN', 'UNDEFINED'):
+            return ''
+        up = s.upper()
+        if re.fullmatch(r'[0-9A-F]{4}|[0-9A-F]{16}', up):
+            nome = _JEDEC.get(up[:4])
+            return f"{nome} ({s})" if nome else f"código JEDEC {s}"
+        return s
+
     if memory_modules:
         for idx, module in enumerate(memory_modules, start=1):
-            manufacturer = padrao(module.get('Manufacturer', ''))
+            manufacturer = padrao(_mem_manuf(module.get('Manufacturer', '')))
             part_number = padrao(module.get('PartNumber', ''))
             capacity = padrao(module.get('Capacity', ''))
             speed = padrao(module.get('Speed', ''))
@@ -4060,7 +4218,11 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
             form_factor = padrao(module.get('FormFactor', ''))
             location = padrao(module.get('Location', ''))
             add_line(f"  Pente de Memória {idx}: {capacity} | {mem_type} | {speed} | {form_factor}")
-            add_line(f"    Fabricante: {manufacturer}")
+            pn = str(module.get('PartNumber', '') or '').strip()
+            pn_txt = f" | Part number: {pn}" if pn and pn.upper() != 'N/A' else ""
+            loc = str(module.get('Location', '') or '').strip()
+            loc_txt = f" | Slot: {loc}" if loc else ""
+            add_line(f"    Fabricante: {manufacturer}{pn_txt}{loc_txt}")
     else:
         add_line("  Pentes de Memória: NÃO OBTIDO")
     total_slots, slots_usados = get_memory_slots_summary(computer_name)
@@ -4136,11 +4298,27 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
 
     # MONITORES
     monitors = get_monitor_infos(computer_name)
+    # O EDID traz o fabricante como código PnP de 3 letras; traduzir os mais comuns.
+    _PNP_MON = {
+        'GSM': 'LG', 'LGD': 'LG Display', 'SAM': 'Samsung', 'SEC': 'Samsung', 'DEL': 'Dell',
+        'ACR': 'Acer', 'AOC': 'AOC', 'PHL': 'Philips', 'LEN': 'Lenovo', 'HWP': 'HP', 'HPN': 'HP',
+        'BNQ': 'BenQ', 'AUS': 'ASUS', 'ACI': 'ASUS', 'VSC': 'ViewSonic', 'AUO': 'AU Optronics',
+        'BOE': 'BOE', 'CMN': 'Innolux', 'SHP': 'Sharp', 'SNY': 'Sony', 'NEC': 'NEC',
+        'IVM': 'Iiyama', 'MSI': 'MSI', 'GBT': 'Gigabyte',
+    }
     if monitors:
         for idx, m in enumerate(monitors, start=1):
-            lines.append(f"Monitor {idx}: {padrao(m.get('Fabricante',''))} | Modelo: {padrao(m.get('Modelo',''))} | Serial: {padrao(m.get('Serial',''))}")
+            fab = str(m.get('Fabricante', '') or '').replace('\x00', '').strip()
+            fab_txt = f"{_PNP_MON[fab.upper()]} ({fab})" if fab.upper() in _PNP_MON else fab
+            modelo_m = str(m.get('Modelo', '') or '').replace('\x00', '').strip()
+            if not modelo_m:
+                modelo_m = 'Tela integrada / sem nome no EDID'
+            serial_m = str(m.get('Serial', '') or '').replace('\x00', '').strip()
+            if serial_m in ('', '0'):
+                serial_m = 'NÃO INFORMADO PELO FABRICANTE'
+            lines.append(f"Monitor {idx}: {padrao(fab_txt)} | Modelo: {modelo_m} | Serial: {serial_m}")
     else:
-        lines.append("Monitor 1: NÃO OBTIDO")
+        lines.append("Monitor: nenhum monitor físico identificado (comum em acesso remoto/RDP ou máquina virtual)")
     lines.append("")  # Linha em branco após monitores
     barra_progresso(16)
 
@@ -4167,7 +4345,8 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     barra_progresso(17)
 
     # PLACA MÃE
-    fabricante_mb, modelo_mb, serial_mb = get_motherboard_info(computer_name)
+    _mbi = _mb()  # reaproveita a consulta já feita na identificação, se houve
+    fabricante_mb, modelo_mb, serial_mb = _mbi.get('f', ''), _mbi.get('m', ''), _mbi.get('s', '')
     lines.append(f"Placa mãe: {padrao(fabricante_mb)} | Modelo: {padrao(modelo_mb)} | Serial: {padrao(serial_mb)}")
     lines.append("")  # Linha em branco após placa mãe
 
@@ -4219,8 +4398,27 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     # IMPRESSORAS
     printers = get_printers(computer_name)
     if printers:
+        _VIRT = ('print to pdf', 'xps document writer', 'onenote', 'fax', 'pdf printer',
+                 'pdfcreator', 'pdf24', 'cutepdf', 'send to', 'snagit')
         for idx, (name, serial, fabricante, modelo) in enumerate(printers, start=1):
-            lines.append(f"Impressora {idx}: {padrao(name)} | Serial/ID: {padrao(serial)} | Fabricante: {padrao(fabricante)} | Modelo: {padrao(modelo)}")
+            nm = str(name or '')
+            low = (nm + ' ' + str(modelo or '')).lower()
+            if 'redirecionada' in low or 'redirected' in low:
+                tipo = 'Redirecionada (RDP)'
+            elif any(k in low for k in _VIRT):
+                tipo = 'Virtual'
+            else:
+                tipo = ''
+            partes = [f"Impressora {idx}: {padrao(name)}"]
+            if tipo:
+                partes.append(f"Tipo: {tipo}")
+            if modelo:
+                partes.append(f"Modelo: {modelo}")
+            if fabricante:
+                partes.append(f"Fabricante: {fabricante}")
+            if serial:
+                partes.append(f"Serial/ID: {serial}")
+            lines.append(" | ".join(partes))
     else:
         lines.append("Impressora: NÃO OBTIDO")
     lines.append("")
@@ -4240,6 +4438,9 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
             lines.append(f"Adaptador {idx}: {desc}")
             ip_txt = f"{ip}/{mascara}" if mascara else ip
             lines.append(f"  IP: {ip_txt} | Gateway: {gw} | DNS: {dns} | MAC: {mac}")
+            ipv6 = net.get('IPv6', '')
+            if ipv6:
+                lines.append(f"  IPv6: {ipv6}")
             if dhcp:
                 lines.append(f"  DHCP: {dhcp}")
     else:
@@ -4272,14 +4473,27 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     # BitLocker
     lines.append("BitLocker:")
     if bitlocker_status:
+        _BL_TXT = {'On': 'Ativado', 'Off': 'Desativado', 'Unknown': 'Desconhecido',
+                   'Locked': 'Bloqueado', 'Unlocked': 'Desbloqueado'}
+        fonte_shell = False
         for vol in bitlocker_status:
             unidade = padrao(vol.get('Unidade', ''))
-            protegido = padrao(vol.get('Protegido', ''))
-            status = padrao(vol.get('Status', ''))
+            protegido = str(vol.get('Protegido', '') or '')
+            protegido = padrao(_BL_TXT.get(protegido, protegido))
+            status = str(vol.get('Status', '') or '')
+            status = _BL_TXT.get(status, status)
             percentual = vol.get('Percentual', None)
-            sufixo = f" | Criptografado: {percentual}%" if percentual is not None else ""
             unidade_txt = unidade.rstrip(':') if isinstance(unidade, str) else unidade
-            lines.append(f"  Unidade {unidade_txt}: Proteção {protegido} | {status}{sufixo}")
+            partes = [f"  Unidade {unidade_txt}: Proteção {protegido}"]
+            if status:
+                partes.append(status)
+            if percentual is not None:
+                partes.append(f"Criptografado: {percentual}%")
+            if vol.get('Fonte') == 'Shell':
+                fonte_shell = True
+            lines.append(" | ".join(partes))
+        if fonte_shell:
+            lines.append("  (detalhes como % criptografado exigem executar como administrador)")
     else:
         lines.append("  NÃO OBTIDO (ou BitLocker não disponível nesta edição do Windows)")
     lines.append("")
