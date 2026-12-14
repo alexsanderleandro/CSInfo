@@ -73,7 +73,7 @@
  [],
  False,
  False,
- 1797272344,
+ 1797273377,
  [('runw.exe',
    'C:\\Users\\alex\\Documents\\Python\\VSCode\\CSInfo\\.venv\\Lib\\site-packages\\PyInstaller\\bootloader\\Windows-64bit-intel\\runw.exe',
    'EXECUTABLE')],
