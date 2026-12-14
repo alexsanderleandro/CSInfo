@@ -1,0 +1,6 @@
+# Bytecode gerado pelo Python
+*.pyc
+
+# Exceção: os .pyc dentro do build/dist fazem parte do executável versionado
+!build/**/*.pyc
+!dist/**/*.pyc

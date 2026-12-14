@@ -4525,10 +4525,7 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
     else:
         lines.append("Windows Update: NÃO OBTIDO")
 
-    # RODAPÉ (mantido mais adiante)
     lines.append("")
-    lines.append("")
-    lines.append("CSInfo by CEOsoftware")
 
     # ADMINISTRADORES (mantém como está)
     lines.append("ADMINISTRADORES")
@@ -4560,6 +4557,12 @@ def main(export_type=None, barra_callback=None, computer_name=None, include_debu
             lines.append(f"{idx}. {name} | Versão: {version} | Editor: {publisher}{sufixo}")
     else:
         lines.append("Nenhum software detectado")
+
+    # RODAPÉ — sempre a última linha do relatório (antes ficava entre Windows Update e
+    # Administradores, aparecendo no meio dos dados no TXT e na tela). O PDF ignora esta
+    # linha e desenha o rodapé próprio em cada página.
+    lines.append("")
+    lines.append("CSInfo by CEOsoftware")
     barra_progresso(23)
 
     # Só gera TXT/PDF se export_type for passado explicitamente e for um dos valores esperados
